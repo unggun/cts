@@ -16,24 +16,92 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
           script: |
-            cd /opt/cts
+            # Everything that touches the code, the venv or the database runs as
+            # the service user. Only the service restarts are privileged. Works
+            # when the login user is the service user, root, or can use sudo.
+            # This log is public: don't print server details.
+            set -euo pipefail
 
-            # Pull latest code
-            git fetch origin main
-            git reset --hard origin/main
+            # Collect the output and print it at the end. If the SSH connection
+            # drops, the script then still finishes instead of dying on a write.
+            log="$(mktemp)"
+            exec 3>&1 >"$log" 2>&1
+            trap 'cat "$log" >&3 || true; rm -f "$log"' EXIT
+
+            APP_DIR=/opt/cts
+            APP_USER=cts
+            APP_HOME="$(getent passwd "$APP_USER" | cut -d: -f6)"
+
+            as_app() {
+              if [ "$(id -un)" = "$APP_USER" ]; then
+                "$@"
+              elif [ "$(id -u)" -eq 0 ]; then
+                runuser -u "$APP_USER" -- env HOME="$APP_HOME" "$@"
+              else
+                sudo -n -u "$APP_USER" -- env HOME="$APP_HOME" "$@"
+              fi
+            }
+
+            as_root() {
+              if [ "$(id -u)" -eq 0 ]; then
+                "$@"
+              else
+                sudo -n "$@"
+              fi
+            }
+
+            cd "$APP_DIR"
+
+            # Stop before changing anything if the service user doesn't own the
+            # tree, because git or pip would then fail halfway.
+            # .git/worktrees belongs to whoever created each worktree.
+            not_owned="$(as_app find "$APP_DIR" -xdev -path "$APP_DIR/.git/worktrees" -prune -o ! -user "$APP_USER" -print -quit)"
+            if [ -n "$not_owned" ]; then
+              echo "Ownership check failed. See docs/runbooks/service-user.md" >&2
+              exit 1
+            fi
+
+            # Pull latest code (public repo, so no key is needed)
+            as_app git fetch https://github.com/unggun/cts.git +refs/heads/main:refs/remotes/origin/main
+            as_app git reset --hard origin/main
 
             # Install/update dependencies
-            /opt/cts/venv/bin/pip install -r requirements.txt --quiet
+            as_app "$APP_DIR/venv/bin/pip" install -r requirements.txt --quiet
 
             # Reinitialize database (safe — only creates missing tables)
-            /opt/cts/venv/bin/python -c "from src.data.database import init_db; init_db()"
+            as_app "$APP_DIR/venv/bin/python" -c "from src.data.database import init_db; init_db()"
 
-            # Restart all running paper trader instances
-            for unit in $(systemctl list-units --type=service --state=running --no-legend 'cts-paper-trader@*' | awk '{print $1}'); do
-              sudo systemctl restart "$unit"
+            # Restart the running paper traders, and the downloader timer if it is
+            # active, all at the same time. One command per unit: the sudo rules
+            # allow only exact unit names.
+            units="$(systemctl list-units --type=service --state=running --no-legend --plain 'cts-paper-trader@*' | awk '{print $1}')"
+            if systemctl is-active --quiet cts-downloader.timer; then
+              units="$units cts-downloader.timer"
+            fi
+            pids=()
+            for unit in $units; do
+              as_root systemctl restart "$unit" &
+              pids+=("$!")
             done
 
-            # Restart timers
-            sudo systemctl restart cts-downloader.timer 2>/dev/null || true
+            # Wait for every restart before failing
+            failed=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || failed=1
+            done
+
+            # A restart succeeds as soon as the process exists, so give a trader
+            # that crashes at startup time to do so, then check them all.
+            sleep 15
+            for unit in $units; do
+              if ! systemctl is-active --quiet "$unit"; then
+                echo "Not active after the restart: $unit"
+                failed=1
+              fi
+            done
+            if [ "$failed" -ne 0 ]; then
+              echo "Deploy failed: not every unit restarted"
+              exit 1
+            fi
 
             echo "Deploy complete: $(date)"

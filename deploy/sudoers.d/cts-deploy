@@ -1,0 +1,13 @@
+# Lets the deploy login restart the services it deploys, and nothing else.
+# Exact unit names on purpose: a sudo wildcard can also match extra arguments.
+# Add or remove a line whenever a strategy is added or removed.
+# Install steps: docs/runbooks/service-user.md
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@bb_squeeze.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@candlestick.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@cvd.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@ma_crossover.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@macd.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@mean_reversion.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@rsi_vwap.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-paper-trader@sr_breakout.service
+cts ALL=(root) NOPASSWD: /usr/bin/systemctl restart cts-downloader.timer

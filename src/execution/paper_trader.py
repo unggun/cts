@@ -36,11 +36,12 @@ from src.learning.regime_gate import GATE_REASON, gate_blocks, gate_enabled
 class PaperTrader:
     """Live paper trading engine."""
 
+    running = True  # cleared by SIGTERM/SIGINT, even before start()
+
     def __init__(self, strategy: str = "darvas", config: dict = None):
         self.config = config or load_config()
         self.strategy = strategy
         self.exchange = create_exchange(self.config)
-        self.running = False
 
         # Load strategy parameters (prefer learned, fallback to config) and
         # the active filter rules
@@ -68,8 +69,15 @@ class PaperTrader:
         signal.signal(signal.SIGTERM, self._shutdown)
 
     def _shutdown(self, signum, frame):
-        print("\nShutting down paper trader...")
+        # Only set the flag: anything more could interrupt a trade halfway.
         self.running = False
+
+    def _pause(self, seconds: float) -> bool:
+        """Sleep in short steps so a stop request ends it. True if still running."""
+        end = time.monotonic() + seconds
+        while self.running and (left := end - time.monotonic()) > 0:
+            time.sleep(min(left, 0.5))
+        return self.running
 
     def start(self):
         """Start the paper trading loop."""
@@ -92,12 +100,12 @@ class PaperTrader:
         print("=" * 60)
         print("Press Ctrl+C to stop.\n")
 
-        self.running = True
-
         while self.running:
             try:
                 self._refresh_learned_state()
                 self._run_cycle(pairs, timeframe)
+                if not self.running:
+                    break
 
                 # Status update
                 total_equity = self._calculate_equity()
@@ -113,13 +121,15 @@ class PaperTrader:
 
                 # Sleep until next candle (simplified — sleep for a portion of timeframe)
                 sleep_seconds = self._get_sleep_seconds(timeframe)
-                time.sleep(sleep_seconds)
+                self._pause(sleep_seconds)
 
             except Exception as e:
                 print(f"Error in trading loop: {e}")
-                time.sleep(30)
+                self._pause(30)
 
-        print(f"\nPaper trader stopped. Final equity: {self._calculate_equity():,.0f} IDR")
+        account = self._account()  # local database only: shutdown must not wait on the network
+        print(f"\nPaper trader stopped. Capital: {account['capital']:,.0f} IDR | "
+              f"Cash: {account['cash']:,.0f} IDR | Open positions: {len(self.positions)}")
 
     def _open_account(self):
         """Load the strategy's stored account; the very first start creates it."""
@@ -155,6 +165,8 @@ class PaperTrader:
         if btc_pair not in pairs:
             self._refresh_candles(btc_pair, timeframe)
         for pair in sorted(pairs, key=lambda p: p != btc_pair):
+            if not self.running:
+                return
             self._process_pair(pair, timeframe)
 
     def _refresh_candles(self, pair: str, timeframe: str):
@@ -176,7 +188,8 @@ class PaperTrader:
                 if attempt < 2:
                     wait = (attempt + 1) * 5
                     print(f"  Retry {attempt+1}/3 fetching {pair} in {wait}s: {e}")
-                    time.sleep(wait)
+                    if not self._pause(wait):
+                        return None
                 else:
                     print(f"  Failed fetching {pair} after 3 attempts: {e}")
         return None

@@ -203,9 +203,11 @@ sudo systemctl status cts-telegram-bot
 journalctl -u cts-learning.service --since today --no-pager
 ```
 
+All services run as the dedicated `cts` user. Run git, pip and python in `/opt/cts` as `cts` too; the deploy workflow does, and it stops before changing anything if `cts` doesn't own the tree. The deploy restarts the running paper traders at the same time, waits for all of them and fails if any isn't active afterwards; it doesn't restart the Telegram bot. Its sudo rules (`deploy/sudoers.d/cts-deploy`) name each unit exactly, so adding or removing a strategy means updating and reinstalling that file. Setup, checks and rollback: `docs/runbooks/service-user.md`.
+
 ### Systemd service files
 
 - `/etc/systemd/system/cts-paper-trader@.service` — template for paper traders
 - `/etc/systemd/system/cts-learning.service` — auto-learning cycle
 - `/etc/systemd/system/cts-learning.timer` — weekly trigger (Sundays at midnight)
-- `/etc/systemd/system/cts-telegram-bot.service` — Telegram bot
+- `/etc/systemd/system/cts-telegram-bot.service` — Telegram bot (drop-in with user and hardening: `deploy/systemd/cts-telegram-bot.service.d/service-user.conf`)
