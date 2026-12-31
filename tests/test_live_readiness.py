@@ -60,14 +60,15 @@ def _insert_params(db_path, strategy, version, when):
     conn.close()
 
 
-def _insert_paper_trade(db_path, strategy, entry_time, pnl_pct, closed=True):
+def _insert_paper_trade(db_path, strategy, entry_time, pnl_pct, closed=True,
+                        account="paper"):
     exit_time = entry_time if closed else None
     conn = get_connection(db_path)
     conn.execute(
         "INSERT INTO trade_journal (mode, pair, strategy, entry_time, entry_price, "
-        "exit_time, pnl_pct) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "exit_time, pnl_pct, account) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         ("paper", "BTC/IDR", strategy, entry_time, 1000000.0, exit_time,
-         pnl_pct if closed else None),
+         pnl_pct if closed else None, account),
     )
     conn.commit()
     conn.close()

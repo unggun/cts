@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 
 from src.data.database import get_connection, init_db
 from src.learning.regime_gate import load_gate_state
+from src.execution.account import ACCOUNT
 from src.execution.live_readiness import KNOWN_STRATEGIES
 
 MIN_PAPER_TRADES = 20
@@ -71,7 +72,8 @@ def load_versions(conn, strategy: str) -> list:
 
 def load_paper_trades(conn, strategy: str) -> list:
     rows = conn.execute(
-        "SELECT entry_time, exit_time, pnl_pct, pnl_absolute, param_id FROM trade_journal "
+        "SELECT entry_time, exit_time, pnl_pct, pnl_absolute, param_id, account "
+        "FROM trade_journal "
         "WHERE strategy = ? AND mode = 'paper' ORDER BY entry_time", (strategy,)).fetchall()
     return [dict(r) for r in rows]
 
@@ -104,12 +106,18 @@ def paper_stats(trades: list, start: datetime, end: datetime | None,
     if n >= 2:
         var = sum((x - mean) ** 2 for x in pnl) / (n - 1)
         se = math.sqrt(var / n)
-    equity, peak, max_dd = capital, capital, 0.0
-    for t in closed:
-        equity += t["pnl_absolute"] or 0.0
-        peak = max(peak, equity)
-        if peak > 0:
-            max_dd = max(max_dd, (peak - equity) / peak)
+    # Returns per trade don't depend on position size, drawdown does: never add up
+    # the paper account and the differently sized trades from before it.
+    max_dd = 0.0
+    for own in (True, False):
+        equity = peak = capital
+        for t in closed:
+            if (t.get("account") == ACCOUNT) != own:
+                continue
+            equity += t["pnl_absolute"] or 0.0
+            peak = max(peak, equity)
+            if peak > 0:
+                max_dd = max(max_dd, (peak - equity) / peak)
     window_end = end or now or datetime.now()
     days = max((window_end - start).total_seconds() / 86400, 0.0)
     return {"closed": n, "open": len(trades) - len([t for t in trades if t["exit_time"]]),

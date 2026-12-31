@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from src.data.database import get_connection, init_db
+from src.execution.account import ACCOUNT, load_account
 
 KNOWN_STRATEGIES = [
     "darvas", "dbw", "candlestick", "macd", "ma_crossover",
@@ -87,26 +88,37 @@ def _empty_bucket() -> dict:
 
 
 def load_paper_stats(strategy: str, cutover: str | None, db_path: str = None) -> dict:
-    """Load paper trading stats, split into pre/current around cutover timestamp."""
+    """Load paper trading stats, split into pre/current around cutover timestamp.
+
+    Only trades of the strategy's paper account count. Trades from before it existed,
+    or carried over into it, used other position sizes and are kept in ``old_account``,
+    which no gate reads.
+    """
     cutoff_dt = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=PAPER_LOOKBACK_DAYS)
     cutover_dt = _parse_ts(cutover) if cutover else None
 
     conn = get_connection(db_path)
     rows = conn.execute(
-        "SELECT entry_time, exit_time, pnl_pct FROM trade_journal "
+        "SELECT entry_time, exit_time, pnl_pct, account FROM trade_journal "
         "WHERE mode = 'paper' AND strategy = ?",
         (strategy,),
     ).fetchall()
     conn.close()
 
-    buckets = {"current": _empty_bucket(), "pre_update": _empty_bucket()}
+    buckets = {"current": _empty_bucket(), "pre_update": _empty_bucket(),
+               "old_account": _empty_bucket()}
     for row in rows:
         if row["exit_time"] is None:
             continue
         entry_dt = _parse_ts(row["entry_time"])
         if entry_dt < cutoff_dt:
             continue
-        bucket_name = "current" if (cutover_dt is None or entry_dt >= cutover_dt) else "pre_update"
+        if row["account"] != ACCOUNT:
+            bucket_name = "old_account"
+        elif cutover_dt is None or entry_dt >= cutover_dt:
+            bucket_name = "current"
+        else:
+            bucket_name = "pre_update"
         b = buckets[bucket_name]
         b["closed"] += 1
         pnl = row["pnl_pct"] or 0.0
@@ -175,6 +187,14 @@ def evaluate_strategy(mc: dict | None, confidence: str | None, paper_stats: dict
     return {"status": status, "gates": gates}
 
 
+def _load_account(strategy: str, db_path: str = None) -> dict | None:
+    conn = get_connection(db_path)
+    try:
+        return load_account(conn, strategy)
+    finally:
+        conn.close()
+
+
 def build_report(strategy: str, db_path: str = None) -> dict:
     """Build a complete readiness report for a strategy.
 
@@ -193,6 +213,7 @@ def build_report(strategy: str, db_path: str = None) -> dict:
         "mc": mc,
         "confidence": confidence,
         "paper": paper,
+        "account": _load_account(strategy, db_path),
         "cutover": cutover,
     }
 
@@ -227,6 +248,13 @@ def format_text(report: dict) -> str:
         lines.append(f"  {g['name']:<22s} {str(value_str):<12s} {mark}  ({g['detail']})")
     lines.append(f"  Paper (current params)  {_fmt_bucket(report['paper']['current'])}")
     lines.append(f"  Paper (pre-update)      {_fmt_bucket(report['paper']['pre_update'])}  (informational)")
+    if report["paper"].get("old_account", {}).get("closed"):
+        lines.append(f"  Paper (old account)     {_fmt_bucket(report['paper']['old_account'])}"
+                     "  (not counted)")
+    account = report.get("account")
+    if account:
+        lines.append(f"  Paper account           {account['capital']:,.0f} IDR capital, "
+                     f"{account['realized']:+,.0f} realized")
     if report["cutover"]:
         lines.append(f"  Param version since ... {report['cutover']}")
     return "\n".join(lines)

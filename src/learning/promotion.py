@@ -171,7 +171,9 @@ def invalid_parameters(inc_params: dict, cand_params: dict, path: str = "") -> l
 # Old versions carry a nested "filters" dict in their parameters. No strategy reads
 # it (filter rules live in the filter_rules table), but Claude kept editing it, so
 # it is dropped wherever parameters are shown, compared or saved.
-LEGACY_PARAM_KEYS = ("filters",)
+# "risk" goes the same way: old versions hold a copy of the risk settings (some edited
+# by Claude), but risk limits come only from the config, so no proposal can raise them.
+LEGACY_PARAM_KEYS = ("filters", "risk")
 
 
 def drop_legacy(params: dict) -> dict:

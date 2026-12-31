@@ -1,13 +1,16 @@
 """The paper trader stops soon after SIGTERM/SIGINT: real process, real signal."""
 import select
 import signal
-import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+import pandas as pd
 import pytest
+
+from src.data.database import get_connection
+from src.execution.account import discrepancy, load_account, load_used_candles
 
 ROOT = Path(__file__).parent.parent
 LIMIT = 5  # seconds from signal to exit
@@ -16,8 +19,9 @@ LIMIT = 5  # seconds from signal to exit
 # the test should send the signal.
 CHILD = r'''
 import sys, time
+import pandas as pd
 from src.config import load_config
-scenario, db = sys.argv[1:]
+scenario, db, statement = sys.argv[1:]
 config = load_config("config.example.yaml")
 config["database"]["path"] = db
 config["notifications"]["telegram"]["enabled"] = False
@@ -50,29 +54,35 @@ if scenario == "error":
     def broken(*a):
         raise RuntimeError("boom")
     trader._run_cycle = broken
-if scenario == "trade":
-    class Conn:
-        """Holds the trade open between its INSERT and its commit."""
-        def __init__(self, conn): self.conn = conn
-        def cursor(self): return self.conn.cursor()
-        def commit(self):
+if scenario in ("buy", "sell"):
+    bar = pd.Timestamp("2026-12-31 10:00")
+    levels = {"entry": 100.0, "stop_loss": 90.0, "risk": 10.0, "target": 130.0}
+    if scenario == "sell":
+        conn = pt.get_connection()
+        trader._open_position(conn, "BTC/IDR", levels, {}, bar)
+        conn.close()
+    def hold(sql):
+        """Hold the transaction open just before the chosen statement runs."""
+        if sql.strip().startswith(statement):
             ready()
             time.sleep(1)
-            self.conn.commit()
     def process(pair, timeframe):
         print("PROCESS", pair)
         conn = pt.get_connection()
-        trader._open_position(Conn(conn), pair, {"entry": 100.0, "stop_loss": 90.0,
-                              "risk": 10.0, "target": 130.0}, {})
+        conn.set_trace_callback(hold)
+        if scenario == "buy":
+            trader._open_position(conn, pair, levels, {}, bar)
+        else:
+            trader._close_position(conn, pair, 120.0, "target")
         conn.close()
     trader._process_pair = process
 trader.start()
 '''
 
 
-def stop(scenario, sig, db):
-    child = subprocess.Popen([sys.executable, "-u", "-c", CHILD, scenario, str(db)], cwd=ROOT,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def stop(scenario, sig, db, statement=""):
+    child = subprocess.Popen([sys.executable, "-u", "-c", CHILD, scenario, str(db),
+                              statement], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         out, deadline = b"", time.monotonic() + 60
         while b"READY\n" not in out:
@@ -110,10 +120,28 @@ def test_signal_before_start_is_not_lost(tmp_path):
     assert "PAUSE" not in stop("before_start", signal.SIGTERM, tmp_path / "t.db")
 
 
-def test_open_trade_is_finished_and_no_new_one_started(tmp_path):
-    out = stop("trade", signal.SIGTERM, tmp_path / "t.db")
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("scenario,statement", [
+    ("buy", "INSERT INTO trade_journal"), ("buy", "UPDATE paper_accounts"), ("buy", "COMMIT"),
+    ("sell", "UPDATE trade_journal"), ("sell", "UPDATE paper_accounts"), ("sell", "COMMIT"),
+])
+def test_trade_in_progress_is_finished_and_no_new_one_started(tmp_path, scenario, statement, sig):
+    """Cash, trade and used candle agree, whichever step the stop arrived at."""
+    db = tmp_path / "t.db"
+    out = stop(scenario, sig, db, statement)
     assert out.count("PROCESS") == 1
-    conn = sqlite3.connect(tmp_path / "t.db")
-    rows = conn.execute("SELECT pair, entry_price FROM trade_journal").fetchall()
+    conn = get_connection(str(db))
+    trade, = conn.execute("SELECT * FROM trade_journal").fetchall()
+    account = load_account(conn, "cvd")
+    candles = load_used_candles(conn, "cvd")
     conn.close()
-    assert rows == [("BTC/IDR", 100.0)]
+    assert (trade["pair"], trade["entry_price"]) == ("BTC/IDR", 100.0)
+    assert candles == {"BTC/IDR": pd.Timestamp("2026-12-31 10:00")}
+    assert abs(discrepancy(account)) < 0.01
+    if scenario == "buy":
+        assert trade["exit_time"] is None
+        assert account["cash"] == pytest.approx(10_000_000 - trade["entry_cost"])
+    else:
+        assert trade["exit_price"] == 120.0
+        assert account["cash"] == pytest.approx(10_000_000 + trade["pnl_absolute"])
+    assert f"Cash: {account['cash']:,.0f} IDR" in out

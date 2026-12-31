@@ -118,6 +118,11 @@ def describe_costs(applied: dict) -> str:
             f"{applied['price_cost_pct']:.4%} price cost per side")
 
 
+def buy_cost(entry_price: float, size: float, applied: dict) -> float:
+    """Cash spent to buy ``size`` coins: price, price cost and buy fee."""
+    return size * (entry_price * (1 + applied["price_cost_pct"])) * (1 + applied["buy_fee_pct"])
+
+
 def net_pnl(entry_price: float, exit_price: float, size: float,
             applied: dict) -> tuple[float, float]:
     """Net P&L of a long trade after the ``costs_for_pair`` rates on both sides.
@@ -125,9 +130,8 @@ def net_pnl(entry_price: float, exit_price: float, size: float,
     Returns ``(pnl_absolute, pnl_pct)`` where ``pnl_pct`` is relative to the
     total cash spent on entry (fill price plus buy fee).
     """
-    buy_px = entry_price * (1 + applied["price_cost_pct"])
     sell_px = exit_price * (1 - applied["price_cost_pct"])
-    cost = size * buy_px * (1 + applied["buy_fee_pct"])
+    cost = buy_cost(entry_price, size, applied)
     proceeds = size * sell_px * (1 - applied["sell_fee_pct"])
     pnl_abs = proceeds - cost
     pnl_pct = pnl_abs / cost if cost > 0 else 0.0

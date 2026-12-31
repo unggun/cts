@@ -134,7 +134,13 @@ strategy:
     trailing_atr_multiplier: 3.0
 
 risk:
-  # Maximum percentage of portfolio per trade
+  # Paper trading and backtests: two separate limits, both a share of capital
+  # (cash plus the entry cost of open positions). Details: docs/paper-account.md
+  # Most a trade may lose if it exits at its stop, costs included.
+  risk_per_trade_pct: 0.01
+  # Most a trade may spend, costs included. It also never spends more than the cash.
+  max_position_value_pct: 0.30
+  # Live trader only: share of the balance RISKED per trade (not a position size).
   max_position_pct: 0.05
   # Maximum number of concurrent positions
   max_positions: 3

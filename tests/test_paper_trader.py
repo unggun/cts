@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 import src.execution.paper_trader as pt
+from src.backtest.sizing import sizing_limits
 from src.data.database import get_connection, init_db
 
 
@@ -58,7 +59,8 @@ def _trader(df, signal_rows, monkeypatch):
     t.positions = {}
     t._last_signal_bar = {}
     t.costs = {"buy_fee_pct": 0.001, "sell_fee_pct": 0.001, "slippage_pct": 0.0}
-    t.capital = t.initial_capital = 10_000_000
+    t.limits = sizing_limits({})
+    t._open_account()
     t.exchange = type("X", (), {"fetch_ohlcv": lambda self, *a, **k: []})()
     t._notify = lambda msg: None
     return t
@@ -120,7 +122,11 @@ def test_regime_gate_blocks_paper_entries(db, monkeypatch, capsys):
     monkeypatch.setattr(pt, "extract_features", lambda frame, i: {"btc_st_1d_up": 0.0})
     t.gate = True
     t._process_pair("BTC/IDR", "1h")
-    assert t.positions == {} and "GATED BTC/IDR" in capsys.readouterr().out
+    assert t.positions == {} and "BTC/IDR: GATED" in capsys.readouterr().out
+    conn = get_connection(db)       # as if this candle had not been dealt with yet
+    conn.execute("DELETE FROM paper_signal_candles")
+    conn.commit()
+    conn.close()
     t._last_signal_bar = {}
     t.gate = False
     t._process_pair("BTC/IDR", "1h")

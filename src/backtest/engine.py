@@ -21,6 +21,7 @@ from src.indicators.features import extract_features
 from src.indicators.regime import DEFAULT_REGIME_PAIR, add_regime_columns
 from src.backtest.costs import costs_for_pair, net_pnl, trading_costs
 from src.backtest.exits import trail_stop
+from src.backtest.sizing import position_size as size_position, sizing_limits
 from src.data.database import get_connection, save_backtest_trades, load_ohlcv
 from src.learning.filter_rules import load_active_filters, apply_filters
 from src.learning.regime_gate import gate_blocks, gate_enabled
@@ -104,11 +105,8 @@ class BacktestEngine:
             btc_df = df
         df = add_regime_columns(df, btc_df, timeframe)
 
-        risk_cfg = self.params.get("risk", {
-            "max_position_pct": 0.05,
-            "max_daily_loss_pct": 0.03,
-        })
-        max_pos_pct = risk_cfg.get("max_position_pct", 0.05)
+        limits = sizing_limits(self.params.get("risk"))
+        applied = costs_for_pair(self.costs, pair)
         strategy_params = self.params.get(self.strategy, self.params)
 
         for i in range(50, len(df)):
@@ -133,16 +131,12 @@ class BacktestEngine:
                     self.rr_rejected_count += 1
                     continue
 
-                # Position sizing
-                risk_amount = self.capital * max_pos_pct
-                if levels["risk"] > 0:
-                    position_size = risk_amount / levels["risk"]
-                else:
+                # Position sizing. One position at a time, so all capital is cash.
+                position_size, no_trade = size_position(
+                    self.capital, self.capital, levels["entry"], levels["stop_loss"],
+                    applied, limits)
+                if no_trade:
                     continue
-
-                cost = position_size * levels["entry"]
-                if cost > self.capital:
-                    position_size = self.capital * 0.95 / levels["entry"]
 
                 # Extract features
                 features = extract_features(df, i)
@@ -184,7 +178,9 @@ class BacktestEngine:
         # Force close any remaining position at end
         if self.position is not None:
             self._close_position(df, len(df) - 1, "end_of_data")
-            # Count the exit costs in the equity curve (and so in max drawdown).
+        # Always end on the final capital: it holds the exit costs of a forced close, and
+        # the loop records nothing on a last bar whose buy signal was turned down.
+        if self.trades:
             self.equity_curve.append({"timestamp": str(df.index[-1]),
                                       "equity": self.capital})
 
