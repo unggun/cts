@@ -251,19 +251,16 @@ class PaperTrader:
             else:
                 # Same ATR trailing stop as the backtest engine, for all positions.
                 from src.indicators.features import _atr
-                highest = max(pos.get("highest_high", pos["entry_price"]), high)
-                changed = highest > pos.get("highest_high", pos["entry_price"])
-                pos["highest_high"] = highest
+                highest = max(pos["highest_high"], high)
                 atr = _atr(df["high"].values, df["low"].values, df["close"].values, 14)
                 trail_mult = strategy_params.get("trailing_atr_multiplier", 3.0)
                 new_stop = trail_stop(pos["entry_price"], pos["stop_loss"],
-                                      pos["highest_high"], atr, trail_mult)
-                if new_stop > pos["stop_loss"]:
-                    pos["stop_loss"] = new_stop
-                    changed = True
+                                      highest, atr, trail_mult)
+                raised = new_stop > pos["stop_loss"]
+                if raised or highest > pos["highest_high"]:
+                    self._update_stop(conn, pos, new_stop, highest)
+                if raised:
                     print(f"  ↗ {pair} trailing stop raised to {new_stop:,.0f}")
-                if changed:
-                    self._persist_stop(conn, pos)
 
         # ── Check entry ──
         # Signals are only acted on once their candle has closed, matching the
@@ -278,7 +275,9 @@ class PaperTrader:
         # Whatever comes of it (a trade, or none because of a filter, the gate, an open
         # position, the position limit or cash), that candle is used up, also after a
         # restart: a signal turned down once is not bought later at another price.
-        if (df.iloc[signal_idx].get(signal_col) == "buy"
+        # After a stop request nothing is decided: the candle stays unused, as for the
+        # pairs the stop skipped, and the next start deals with it.
+        if (self.running and df.iloc[signal_idx].get(signal_col) == "buy"
                 and self._last_signal_bar.get(pair) != signal_bar):
             levels = dict(levels_fn(df, signal_idx, strategy_params))
             # Fill at the current price, keeping the signal's stop/target.
@@ -400,6 +399,8 @@ class PaperTrader:
                                            levels["entry"], levels["stop_loss"],
                                            applied, self.limits)
             if signal_bar is not None:
+                if acct.load_used_candles(conn, self.strategy).get(pair) == signal_bar:
+                    no_trade = "another running trader already dealt with this signal"
                 acct.mark_candle_used(conn, self.strategy, pair, signal_bar)
             if not no_trade:
                 pos = {
@@ -463,18 +464,21 @@ class PaperTrader:
         pnl_absolute, pnl_pct = net_pnl(
             pos["entry_price"], exit_price, pos["position_size"], applied)
         with acct.transaction(conn):
-            conn.execute("""
+            closed = conn.execute("""
                 UPDATE trade_journal SET
                     exit_time=?, exit_price=?, exit_reason=?,
                     pnl_pct=?, pnl_absolute=?, costs_json=?
-                WHERE id=?
+                WHERE id=? AND exit_time IS NULL
             """, (
                 datetime.now().isoformat(), exit_price, reason,
                 pnl_pct, pnl_absolute, json.dumps(applied), pos["id"],
-            ))
-            if pos["account"] == acct.ACCOUNT:
+            )).rowcount == 1
+            if closed and pos["account"] == acct.ACCOUNT:
                 acct.add_cash(conn, self.strategy, pos["entry_cost"] + pnl_absolute)
         del self.positions[pair]
+        if not closed:
+            print(f"  ⚠️ {pair} was already closed by another running trader; nothing changed")
+            return
 
         emoji = "✅" if pnl_pct > 0 else "❌"
         old = "" if pos["account"] == acct.ACCOUNT else " | from before this account"
@@ -490,11 +494,13 @@ class PaperTrader:
             + ("\nOpened before the current account; not part of its results" if old else "")
         )
 
-    def _persist_stop(self, conn, pos: dict):
-        """Save the trailing stop and its high-water mark so they survive restarts."""
+    def _update_stop(self, conn, pos: dict, stop_loss: float, highest_high: float):
+        """Store the trailing stop and its high-water mark, then use them. In that order:
+        if the write fails, the next check sees the same change and tries again."""
         conn.execute("UPDATE trade_journal SET stop_loss=?, highest_high=? WHERE id=?",
-                     (pos["stop_loss"], pos["highest_high"], pos["id"]))
+                     (stop_loss, highest_high, pos["id"]))
         conn.commit()
+        pos["stop_loss"], pos["highest_high"] = stop_loss, highest_high
 
     def _restore_positions(self):
         """Restore open positions from DB on startup."""

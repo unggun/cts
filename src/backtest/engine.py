@@ -178,7 +178,9 @@ class BacktestEngine:
         # Force close any remaining position at end
         if self.position is not None:
             self._close_position(df, len(df) - 1, "end_of_data")
-            # Count the exit costs in the equity curve (and so in max drawdown).
+        # Always end on the final capital: it holds the exit costs of a forced close, and
+        # the loop records nothing on a last bar whose buy signal was turned down.
+        if self.trades:
             self.equity_curve.append({"timestamp": str(df.index[-1]),
                                       "equity": self.capital})
 

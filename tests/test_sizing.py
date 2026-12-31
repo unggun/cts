@@ -108,3 +108,26 @@ def test_paper_trader_takes_risk_from_the_config_only():
     t.config, t.strategy = {"risk": {"max_positions": 3}}, "cvd"
     t._apply_params({"id": 1, "version": 1, "parameters": dict(GREEDY)})
     assert t.params["risk"] == {"max_positions": 3}
+
+
+def test_drawdown_counts_a_last_bar_loss_followed_by_a_rejected_buy(monkeypatch):
+    """Stopped out on the last bar, which also has a buy signal too small to place."""
+    import pandas as pd
+    import src.backtest.engine as eng
+    df = pd.DataFrame({"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0, "volume": 1.0},
+                      index=pd.date_range("2026-01-01", periods=60, freq="1h"))
+    df.iloc[-1, df.columns.get_loc("low")] = 80.0
+
+    def detect(frame, params):
+        frame = frame.copy()
+        frame["sig"] = None
+        frame.iloc[[-5, -1], frame.columns.get_loc("sig")] = "buy"
+        return frame
+    monkeypatch.setitem(eng.STRATEGY_REGISTRY, "last", (detect, "sig", lambda *a: {
+        "entry": 100.0, "stop_loss": 90.0, "target": 150.0, "risk": 10.0, "risk_reward": 5.0}))
+    monkeypatch.setattr(eng, "extract_features", lambda *a: {})
+    monkeypatch.setattr(sizing, "MIN_ORDER_IDR", 0.093 * 500_000)  # met by the first buy only
+    e = BacktestEngine("last", {}, 500_000, costs=trading_costs({}), filters=[])
+    result = e.run(df, "BTC/IDR", "1h", btc_df=df)
+    assert [t["exit_reason"] for t in e.trades] == ["stop_loss"]
+    assert result["max_drawdown"] == pytest.approx(0.01)

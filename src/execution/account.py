@@ -54,20 +54,20 @@ def open_account(conn, strategy: str, initial_capital: float) -> int:
 def load_account(conn, strategy: str) -> dict | None:
     """``cash``, ``invested`` (entry cost of open positions), ``capital``, ``realized``
     (net P&L of closed trades), ``open``, ``closed`` and ``initial_capital``."""
-    row = conn.execute("SELECT initial_capital, cash, created_at FROM paper_accounts "
-                       "WHERE strategy=?", (strategy,)).fetchone()
+    # One statement, so cash and trades come from the same moment even while a trader writes.
+    row = conn.execute("""
+        SELECT a.initial_capital, a.cash, a.created_at,
+               COALESCE(SUM(CASE WHEN t.exit_time IS NULL THEN t.entry_cost END), 0) AS invested,
+               COALESCE(SUM(CASE WHEN t.exit_time IS NOT NULL THEN t.pnl_absolute END), 0)
+                   AS realized,
+               COUNT(t.id) - COUNT(t.exit_time) AS open, COUNT(t.exit_time) AS closed
+        FROM paper_accounts a LEFT JOIN trade_journal t
+          ON t.mode='paper' AND t.strategy=a.strategy AND t.account=?
+        WHERE a.strategy=? GROUP BY a.strategy
+    """, (ACCOUNT, strategy)).fetchone()
     if row is None:
         return None
-    t = conn.execute("""
-        SELECT COALESCE(SUM(CASE WHEN exit_time IS NULL THEN entry_cost END), 0) AS invested,
-               COALESCE(SUM(CASE WHEN exit_time IS NOT NULL THEN pnl_absolute END), 0) AS realized,
-               COUNT(*) - COUNT(exit_time) AS open, COUNT(exit_time) AS closed
-        FROM trade_journal WHERE mode='paper' AND strategy=? AND account=?
-    """, (strategy, ACCOUNT)).fetchone()
-    return {"strategy": strategy, "initial_capital": row["initial_capital"],
-            "created_at": row["created_at"], "cash": row["cash"], "invested": t["invested"],
-            "capital": row["cash"] + t["invested"], "realized": t["realized"],
-            "open": t["open"], "closed": t["closed"]}
+    return dict(row, strategy=strategy, capital=row["cash"] + row["invested"])
 
 
 def discrepancy(account: dict) -> float:

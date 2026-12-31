@@ -123,6 +123,10 @@ def test_regime_gate_blocks_paper_entries(db, monkeypatch, capsys):
     t.gate = True
     t._process_pair("BTC/IDR", "1h")
     assert t.positions == {} and "BTC/IDR: GATED" in capsys.readouterr().out
+    conn = get_connection(db)       # as if this candle had not been dealt with yet
+    conn.execute("DELETE FROM paper_signal_candles")
+    conn.commit()
+    conn.close()
     t._last_signal_bar = {}
     t.gate = False
     t._process_pair("BTC/IDR", "1h")

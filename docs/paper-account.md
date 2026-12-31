@@ -46,7 +46,7 @@ candle then counts as used whatever the result: a trade, or none because of a fi
 regime gate, risk/reward, a position already open in that pair, the limit of 3 positions, or
 cash. This is stored in `paper_signal_candles`, so it also holds after a restart.
 
-If the trader stops before the decision is stored, the candle is not used, and no trade or
+If the trader stops before the decision is stored, or was asked to stop, the candle is not used, and no trade or
 cash change exists either. It is looked at again on restart if it is still the newest closed
 candle.
 

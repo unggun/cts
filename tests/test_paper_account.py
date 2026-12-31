@@ -88,8 +88,7 @@ def test_kill_in_the_middle_of_an_open_trade(db, monkeypatch):
         conn = get_connection(db)
         t._open_position(conn, "BTC/IDR", LEVELS, {"rsi": 31.5}, BAR)
         pos = t.positions["BTC/IDR"]
-        pos["highest_high"], pos["stop_loss"] = 130.0, 112.0
-        t._persist_stop(conn, pos)
+        t._update_stop(conn, pos, 112.0, 130.0)
         with open(db + ".mem", "w") as f:
             json.dump({"positions": t.positions, "bars": {k: str(v) for k, v in
                                                           t._last_signal_bar.items()},
@@ -371,3 +370,83 @@ def test_journal_drawdown_never_adds_old_and_new_trades_together():
     s = paper_stats([trade(1, None), trade(2, acct.CARRIED_OVER), trade(3, acct.ACCOUNT)],
                     datetime(2026, 12, 1), None, 1_000_000)
     assert s["closed"] == 3 and s["max_drawdown"] == pytest.approx(0.2)
+
+
+# ── Two traders on one account, failed writes, stop requests ────────────
+
+def test_two_running_traders_cannot_credit_or_buy_twice(db, monkeypatch):
+    first = _trader(monkeypatch, _config())
+    conn = get_connection(db)
+    first._open_position(conn, "BTC/IDR", LEVELS, {}, BAR)
+    second = _trader(monkeypatch, _config())
+    first._close_position(conn, "BTC/IDR", 120.0, "target")
+    state = _state(db)
+    second._close_position(conn, "BTC/IDR", 125.0, "target")
+    assert second.positions == {} and _state(db) == state
+    _check(second)
+
+    later = BAR + pd.Timedelta(hours=1)
+    first._open_position(conn, "ETH/IDR", LEVELS, {}, later)
+    state = _state(db)
+    assert "another running trader" in second._open_position(conn, "ETH/IDR", LEVELS, {}, later)
+    assert second.positions == {} and _state(db) == state
+    conn.close()
+
+
+def test_account_read_during_a_buy_is_from_one_moment(db, monkeypatch):
+    t = _trader(monkeypatch, _config())
+    reader, writer = get_connection(db), get_connection(db)
+    statements = []
+
+    def buy_after_the_first_read(sql):
+        statements.append(sql)
+        if len(statements) == 2:
+            t._open_position(writer, "BTC/IDR", LEVELS, {}, BAR)
+    reader.set_trace_callback(buy_after_the_first_read)
+    assert acct.load_account(reader, "fake")["capital"] == pytest.approx(10e6)
+    assert len(statements) == 1
+    reader.close(), writer.close()
+
+
+def test_failed_stop_write_is_tried_again(db, monkeypatch):
+    start, _ = _signal_trader(db, monkeypatch)
+    t = start()
+    t._process_pair("BTC/IDR", "1h")          # buys at 100; the candle's high is 101
+    write, calls = t._update_stop, []
+
+    def flaky(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        write(*args)
+    t._update_stop = flaky
+    with pytest.raises(OSError):
+        t._process_pair("BTC/IDR", "1h")
+    assert t.positions["BTC/IDR"]["highest_high"] == 100.0
+    t._process_pair("BTC/IDR", "1h")
+    conn = get_connection(db)
+    stored = conn.execute("SELECT highest_high FROM trade_journal").fetchone()[0]
+    conn.close()
+    assert stored == t.positions["BTC/IDR"]["highest_high"] == 101.0
+
+
+def test_stop_during_a_sale_starts_no_new_buy_and_keeps_the_signal(db, monkeypatch):
+    start, bar = _signal_trader(db, monkeypatch)
+    conn = get_connection(db)
+    t = start()
+    t._open_position(conn, "BTC/IDR", dict(LEVELS, stop_loss=99.5), {},
+                     bar - pd.Timedelta(hours=1))
+    close = t._close_position
+
+    def close_then_stop(*args):
+        close(*args)
+        t._shutdown(signal.SIGTERM, None)
+    t._close_position = close_then_stop
+    t._process_pair("BTC/IDR", "1h")          # low 99 hits the stop
+    assert t.positions == {} and t._last_signal_bar["BTC/IDR"] != bar
+    _check(t)
+
+    t = start()                               # the restart deals with the signal
+    t._process_pair("BTC/IDR", "1h")
+    assert "BTC/IDR" in t.positions and t._last_signal_bar["BTC/IDR"] == bar
+    conn.close()
