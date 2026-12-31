@@ -57,7 +57,7 @@ def _trader(df, signal_rows, monkeypatch):
     t.param_row_id = 7
     t.positions = {}
     t._last_signal_bar = {}
-    t.costs = {"fee_pct": 0.001, "slippage_pct": 0.0}
+    t.costs = {"buy_fee_pct": 0.001, "sell_fee_pct": 0.001, "slippage_pct": 0.0}
     t.capital = t.initial_capital = 10_000_000
     t.exchange = type("X", (), {"fetch_ohlcv": lambda self, *a, **k: []})()
     t._notify = lambda msg: None

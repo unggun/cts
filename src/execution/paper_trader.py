@@ -20,7 +20,7 @@ from src.data.database import (
     get_connection, init_db, load_ohlcv, upsert_ohlcv, load_latest_parameter_row,
 )
 from src.backtest.engine import STRATEGY_REGISTRY
-from src.backtest.costs import net_pnl, trading_costs
+from src.backtest.costs import costs_for_pair, describe_costs, net_pnl, trading_costs
 from src.backtest.exits import trail_stop
 from src.data.candles import last_closed_index
 from src.indicators.features import extract_features
@@ -86,6 +86,8 @@ class PaperTrader:
         print(f"Pairs: {', '.join(pairs)}")
         print(f"Timeframe: {timeframe}")
         print(f"Initial capital: {self.capital:,.0f} IDR")
+        for pair in pairs:
+            print(f"Costs {pair}: {describe_costs(costs_for_pair(self.costs, pair))}")
         print(f"Parameters: {json.dumps(self.params, indent=2, default=str)}")
         print("=" * 60)
         print("Press Ctrl+C to stop.\n")
@@ -350,6 +352,7 @@ class PaperTrader:
             "is_ath": levels.get("is_ath", False),
             "highest_high": levels["entry"],
             "features": features,
+            "costs": costs_for_pair(self.costs, pair),
         }
 
         # Persist to DB
@@ -358,13 +361,14 @@ class PaperTrader:
             INSERT INTO trade_journal
             (mode, pair, strategy, direction, entry_time, entry_price,
              stop_loss, take_profit, position_size, features_json,
-             protection_mode, param_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             protection_mode, param_id, costs_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             "paper", pair, self.strategy, "long",
             self.positions[pair]["entry_time"], levels["entry"],
             levels["stop_loss"], levels.get("target"), position_size,
             json.dumps(features), "simulated", self.param_row_id,
+            json.dumps(self.positions[pair]["costs"]),
         ))
         self.positions[pair]["id"] = cur.lastrowid
         conn.commit()
@@ -387,10 +391,11 @@ class PaperTrader:
         """Close a paper trading position and journal it."""
         pos = self.positions.pop(pair)
 
+        # A trade keeps the costs recorded when it opened. Positions opened
+        # before costs were recorded have none and pay the current ones.
+        applied = pos.get("costs") or costs_for_pair(self.costs, pair)
         pnl_absolute, pnl_pct = net_pnl(
-            pos["entry_price"], exit_price, pos["position_size"],
-            self.costs["fee_pct"], self.costs["slippage_pct"],
-        )
+            pos["entry_price"], exit_price, pos["position_size"], applied)
         self.capital += pnl_absolute
 
         emoji = "✅" if pnl_pct > 0 else "❌"
@@ -403,13 +408,13 @@ class PaperTrader:
         cur.execute("""
             UPDATE trade_journal SET
                 exit_time=?, exit_price=?, exit_reason=?,
-                pnl_pct=?, pnl_absolute=?
+                pnl_pct=?, pnl_absolute=?, costs_json=?
             WHERE mode='paper' AND pair=? AND strategy=?
                 AND exit_time IS NULL
             ORDER BY created_at DESC LIMIT 1
         """, (
             datetime.now().isoformat(), exit_price, reason,
-            pnl_pct, pnl_absolute, pair, self.strategy
+            pnl_pct, pnl_absolute, json.dumps(applied), pair, self.strategy
         ))
         conn.commit()
 
@@ -434,7 +439,7 @@ class PaperTrader:
         cur = conn.cursor()
         cur.execute("""
             SELECT id, pair, entry_time, entry_price, stop_loss, take_profit,
-                   position_size, features_json
+                   position_size, features_json, costs_json
             FROM trade_journal
             WHERE mode='paper' AND strategy=? AND exit_time IS NULL
         """, (self.strategy,))
@@ -452,6 +457,7 @@ class PaperTrader:
                 "position_size": row["position_size"],
                 "is_ath": False,
                 "features": json.loads(row["features_json"] or "{}"),
+                "costs": json.loads(row["costs_json"] or "null"),
             }
         conn.close()
         if self.positions:

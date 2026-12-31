@@ -59,7 +59,7 @@ CONFIG = {
     "trading": {"pairs": ["BTC/IDR"], "timeframes": ["1h"]},
     "strategy": {"fake": {"min_risk_reward": 0.0, "tp": 0.5}},
     "risk": {"max_position_pct": 0.05},
-    "costs": {"fee_pct": 0.0, "slippage_pct": 0.0},
+    "costs": {"buy_fee_pct": 0.0, "sell_fee_pct": 0.0, "slippage_pct": 0.0},
 }
 
 
@@ -209,7 +209,7 @@ def test_drawdown_includes_liquidation_costs(monkeypatch):
                           "risk": 50.0, "risk_reward": 2.0}))
     monkeypatch.setattr(eng_mod, "extract_features", lambda df, i: {})
     e = BacktestEngine("hold", {"hold": {"min_risk_reward": 0.0}}, 1_000_000,
-                       costs={"fee_pct": 0.01, "slippage_pct": 0.0}, filters=[])
+                       costs={"buy_fee_pct": 0.01, "sell_fee_pct": 0.01, "slippage_pct": 0.0}, filters=[])
     res = e.run(_df(), "BTC/IDR", "1h")
     assert e.trades[0]["exit_reason"] == "end_of_data"
     assert e.equity_curve[-1]["equity"] == pytest.approx(e.capital)
@@ -230,7 +230,7 @@ def test_indicators_warm_up_before_holdout(monkeypatch):
     monkeypatch.setattr(eng_mod, "extract_features", lambda df, i: {})
     df = _df()
     e = BacktestEngine("warm", {"warm": {"min_risk_reward": 0.0}}, 1_000_000,
-                       costs={"fee_pct": 0.0, "slippage_pct": 0.0}, filters=[])
+                       costs={"buy_fee_pct": 0.0, "sell_fee_pct": 0.0, "slippage_pct": 0.0}, filters=[])
     e.run(df, "BTC/IDR", "1h", trade_start=df.index[99])
     assert [pd.Timestamp(t["entry_time"]) for t in e.trades] == [df.index[99]]
 
@@ -246,7 +246,7 @@ def test_empty_filter_override_ignores_db_rules(monkeypatch):
                           "risk": 5.0, "risk_reward": 0.1}))
     monkeypatch.setattr(eng_mod, "extract_features", lambda df, i: {"x": 1.0})
     e = BacktestEngine("every", {"every": {"min_risk_reward": 0.0}}, 1_000_000,
-                       costs={"fee_pct": 0.0, "slippage_pct": 0.0}, filters=[])
+                       costs={"buy_fee_pct": 0.0, "sell_fee_pct": 0.0, "slippage_pct": 0.0}, filters=[])
     res = e.run(_df(), "BTC/IDR", "1h")
     assert e.trades and res["filtered_trades"] == 0
 

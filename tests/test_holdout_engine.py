@@ -37,7 +37,7 @@ def fake_strategy(monkeypatch):
 def _run(params, **kw):
     df = _df()
     e = BacktestEngine("fake", params, 1_000_000,
-                       costs={"fee_pct": 0.0, "slippage_pct": 0.0}, **kw.pop("ctor", {}))
+                       costs={"buy_fee_pct": 0.0, "sell_fee_pct": 0.0, "slippage_pct": 0.0}, **kw.pop("ctor", {}))
     return e, e.run(df, "BTC/IDR", "1h", **kw)
 
 

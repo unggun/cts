@@ -153,10 +153,29 @@ risk:
     retry_backoff_seconds: [1, 2, 4]
 
 costs:
-  # Per-side trading costs applied in backtests and paper trading.
-  # Check your Tokocrypto fee tier and adjust.
-  fee_pct: 0.001        # 0.10% per buy and per sell
-  slippage_pct: 0.0005  # 0.05% adverse fill per side
+  # Charged in backtests, paper trading and every learning test. All values are
+  # fractions: 0.2222% is 0.002222. Details: docs/trading-costs.md
+  #
+  # Fees: all-in rates for a Tokocrypto IDR market order (June 2026,
+  # support.tokocrypto.com article 360004044591).
+  #   buy:  0.20% trading fee + 0.0222% exchange levy
+  #   sell: 0.20% trading fee + 0.0222% exchange levy + 0.21% income tax
+  # These replace the old single fee_pct, which is ignored with a warning.
+  buy_fee_pct: 0.002222
+  sell_fee_pct: 0.004322
+  # Price cost: how much worse than the quoted price each side fills. A trade pays
+  # the LARGER of slippage_pct and its pair's half-spread, never both added.
+  slippage_pct: 0.0005
+  # Half the gap between best bid and best ask: median of 21 samples per pair,
+  # 31 Dec 2026, 16:19-16:59 CET. "default" applies to pairs not listed.
+  half_spread_pct:
+    "BTC/IDR": 0.000345
+    "ETH/IDR": 0.000551
+    "SOL/IDR": 0.000468
+    "BNB/IDR": 0.000638
+    "XRP/IDR": 0.000324
+    "DOGE/IDR": 0.000578
+    default: 0.000638   # the widest measured
 
 simulation:
   # Monte Carlo settings

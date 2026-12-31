@@ -107,7 +107,9 @@ The analyzer learns from the **unfiltered** train trades, so a filter's blind sp
 
 ### Costs and Paper/Backtest Parity
 
-Backtests and paper trades charge `costs.fee_pct` and `costs.slippage_pct` per side (`src/backtest/costs.py`). The paper trader enters only on closed candles (`src/data/candles.py`) and uses the same ATR trailing stop as the engine (`src/backtest/exits.py`), persisting ratcheted stops to `trade_journal`. The live trader still acts on the forming candle and does not trail fixed-target (OCO) positions.
+`src/backtest/costs.py` is the only place that turns prices into net P&L; the engine, the paper trader and every learning tool use it. Fees are separate per side and all-in for IDR market orders: `costs.buy_fee_pct` (0.2222%) and `costs.sell_fee_pct` (0.4322%, includes income tax). On top, each side pays a price cost: the **larger** of the pair's `costs.half_spread_pct` and `costs.slippage_pct`, never the sum (`half_spread_pct.default` covers unlisted pairs). The old single `costs.fee_pct` is ignored with a warning. Each trade stores the rates it was charged in `costs_json` (`trade_journal`, `backtest_trades`): NULL means an older trade, or a live trade, whose P&L is gross. A paper position keeps the rates recorded when it opened. Rates, sources and measured spreads: `docs/trading-costs.md`.
+
+The paper trader enters only on closed candles (`src/data/candles.py`) and uses the same ATR trailing stop as the engine (`src/backtest/exits.py`), persisting ratcheted stops to `trade_journal`. The live trader still acts on the forming candle and does not trail fixed-target (OCO) positions.
 
 ### Backtest Tool
 

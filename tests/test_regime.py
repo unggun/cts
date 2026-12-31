@@ -112,7 +112,7 @@ def test_engine_adds_regime_features_to_trades(monkeypatch):
                           "risk_reward": 0.1}))
     df = _ohlcv(_walk(24 * 30, 8))
     e = BacktestEngine("every", {"every": {"min_risk_reward": 0.0}}, 1_000_000,
-                       costs={"fee_pct": 0.0, "slippage_pct": 0.0}, filters=[])
+                       costs={"buy_fee_pct": 0.0, "sell_fee_pct": 0.0, "slippage_pct": 0.0}, filters=[])
     e.run(df, "BTC/IDR", "1h")                     # BTC is its own regime pair
     late = [t for t in e.trades if pd.Timestamp(t["entry_time"]) > df.index[24 * 15]]
     assert late and all("btc_st_4h_up" in t["features"] and "st_1d_up" in t["features"]
