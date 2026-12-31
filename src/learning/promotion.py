@@ -370,6 +370,7 @@ def run_promotion(strategy: str, review: dict, findings: dict, config: dict,
     evaluation = {
         "holdout_start": str(trade_start),
         "regime_gate": gate,
+        "costs": costs,  # holdout results are only comparable under the same costs
         "incumbent": incumbent,
         "candidate": candidate,
         "candidate_filters": [f"{f['feature']} {f['operator']} {f['threshold']}"

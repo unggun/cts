@@ -181,6 +181,19 @@ def init_db(db_path: str = None):
             if "duplicate column" not in str(e):
                 raise
 
+    # ── Migration: the cost rates each trade was charged ──
+    # JSON from src/backtest/costs.py:costs_for_pair. NULL on trades from before
+    # this column, and on live trades, whose P&L is the gross price change.
+    for table in ("trade_journal", "backtest_trades"):
+        cur.execute(f"PRAGMA table_info({table})")
+        if "costs_json" not in {row["name"] for row in cur.fetchall()}:
+            try:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN costs_json TEXT")
+            except sqlite3.OperationalError as e:
+                # Another process (paper trader, learning cycle) added it first.
+                if "duplicate column" not in str(e):
+                    raise
+
     # ── Migration: holdout evaluation of each Claude proposal ──
     # Written by src/learning/promotion.py; read back into the next prompt.
     cur.execute("PRAGMA table_info(learning_sessions)")
@@ -250,15 +263,16 @@ def save_backtest_trades(conn: sqlite3.Connection, trades: list[dict]):
             INSERT INTO backtest_trades
             (run_id, strategy, pair, timeframe, direction, entry_time, entry_price,
              exit_time, exit_price, stop_loss, take_profit, position_size,
-             pnl_pct, pnl_absolute, exit_reason, features_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             pnl_pct, pnl_absolute, exit_reason, features_json, costs_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             t["run_id"], t["strategy"], t["pair"], t["timeframe"],
             t.get("direction", "long"), t["entry_time"], t["entry_price"],
             t.get("exit_time"), t.get("exit_price"), t.get("stop_loss"),
             t.get("take_profit"), t.get("position_size"),
             t.get("pnl_pct"), t.get("pnl_absolute"), t.get("exit_reason"),
-            json.dumps(t.get("features", {}))
+            json.dumps(t.get("features", {})),
+            json.dumps(t["costs"]) if t.get("costs") else None,
         ))
     conn.commit()
 

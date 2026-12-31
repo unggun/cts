@@ -19,7 +19,7 @@ from src.indicators.mean_reversion import detect_mean_reversion, calculate_mean_
 from src.indicators.bb_squeeze import detect_bb_squeeze, calculate_bb_squeeze_levels
 from src.indicators.features import extract_features
 from src.indicators.regime import DEFAULT_REGIME_PAIR, add_regime_columns
-from src.backtest.costs import net_pnl, trading_costs
+from src.backtest.costs import costs_for_pair, net_pnl, trading_costs
 from src.backtest.exits import trail_stop
 from src.data.database import get_connection, save_backtest_trades, load_ohlcv
 from src.learning.filter_rules import load_active_filters, apply_filters
@@ -235,10 +235,9 @@ class BacktestEngine:
         if exit_price is None:
             exit_price = df.iloc[i]["close"]
 
+        applied = costs_for_pair(self.costs, pos["pair"])
         pnl_absolute, pnl_pct = net_pnl(
-            pos["entry_price"], exit_price, pos["position_size"],
-            self.costs["fee_pct"], self.costs["slippage_pct"],
-        )
+            pos["entry_price"], exit_price, pos["position_size"], applied)
 
         self.capital += pnl_absolute
 
@@ -259,6 +258,7 @@ class BacktestEngine:
             "pnl_absolute": pnl_absolute,
             "exit_reason": reason,
             "features": pos.get("features", {}),
+            "costs": applied,
         }
         self.trades.append(trade)
         self.position = None

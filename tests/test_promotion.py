@@ -133,7 +133,7 @@ def test_evaluate_bundle_only_counts_holdout_and_charges_costs(fake_strategy):
     start = dfs["BTC/IDR"].index[300]
     params = {"fake": {"min_risk_reward": 0.0}, "risk": {"max_position_pct": 0.05}}
     m = pr.evaluate_bundle("fake", params, [], dfs, "1h", start,
-                           {"fee_pct": 0.001, "slippage_pct": 0.0}, 1_000_000)
+                           {"buy_fee_pct": 0.001, "sell_fee_pct": 0.001, "slippage_pct": 0.0}, 1_000_000)
     assert m["trades"] == 2 * 10          # bars 300..399, every 10th, two pairs
     # +0.5 on 100 minus 0.2% fees
     assert m["expectancy"] == pytest.approx(0.005 - 0.002, abs=2e-4)

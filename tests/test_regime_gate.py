@@ -108,7 +108,7 @@ def test_state_is_stored_and_survives_promotion(db):
 def test_engine_skips_entries_only_when_gated(db, btc_trend):
     df = _df()
     def trades(**kw):
-        eng = BacktestEngine("fake", {"min_risk_reward": 0.0}, costs={"fee_pct": 0,
+        eng = BacktestEngine("fake", {"min_risk_reward": 0.0}, costs={"buy_fee_pct": 0, "sell_fee_pct": 0,
                              "slippage_pct": 0}, filters=[], **kw)
         res = eng.run(df.copy(), "ETH/IDR", "1h")
         return len(eng.trades), res.get("gate_blocked")
