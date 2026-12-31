@@ -31,8 +31,13 @@ STUBS = {
     "systemctl": 'case "$1" in '
                  'list-units) [ "$FAIL" = list-units ] && exit 1; '
                  'printf "cts-paper-trader@%s.service loaded active running x\\n" cvd macd;; '
-                 'is-active) [ "$TIMER_ACTIVE" = 1 ];; '
-                 '*) log systemctl "$@"; [ "$FAIL" != "$1" ];; esac',
+                 'is-active) [ "$3" != "$DEAD" ] && { [ "$3" != cts-downloader.timer ] || [ "$TIMER_ACTIVE" = 1 ]; };; '
+                 # Each restart waits until all the others have started too.
+                 'restart) log systemctl "$@"; for i in $(seq 100); do '
+                 '[ "$(grep -c "systemctl restart" "$LOG")" -ge $((2 + TIMER_ACTIVE)) ] && break; /bin/sleep 0.05; done; '
+                 '[ "$i" -lt 100 ] || echo "NOT PARALLEL"; [ "$FAIL" != "$2" ];; '
+                 '*) log systemctl "$@";; esac',
+    "sleep": "exit 0",
 }
 
 
@@ -57,22 +62,24 @@ def run(tmp_path):
     script = script.replace("APP_DIR=/opt/cts\n", f"APP_DIR={app}\n")
     assert "/opt/cts" not in script  # nothing can reach a real install
 
-    def _run(user, fail="", not_owned="", timer_active="1"):
+    def _run(user, fail="", not_owned="", timer_active="1", dead="", stdout=subprocess.PIPE):
         log.write_text("")
         env = {"PATH": f"{stubs}:{os.environ['PATH']}", "LOG": str(log), "FAKE_USER": user,
-               "FAIL": fail, "NOT_OWNED": not_owned, "TIMER_ACTIVE": timer_active}
-        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True,
-                                text=True, timeout=30)
-        return result, log.read_text().splitlines()
+               "FAIL": fail, "NOT_OWNED": not_owned, "TIMER_ACTIVE": timer_active, "DEAD": dead}
+        result = subprocess.run(["bash", "-c", script], env=env, stdout=stdout,
+                                stderr=subprocess.PIPE, text=True, timeout=30)
+        calls = log.read_text().splitlines()
+        # The restarts run at the same time, so their order is not fixed.
+        return result, calls[:5] + sorted(calls[5:])
 
     return _run
 
 
 SUCCESS = [
     "cts find", "cts git fetch", "cts git reset", "cts pip", "cts python",
+    "root systemctl restart cts-downloader.timer",
     "root systemctl restart cts-paper-trader@cvd.service",
     "root systemctl restart cts-paper-trader@macd.service",
-    "root systemctl restart cts-downloader.timer",
 ]
 
 
@@ -86,16 +93,44 @@ def test_only_restarts_are_privileged(run, user):
     assert result.returncode == 0, result.stderr
     assert calls == SUCCESS
     assert "Deploy complete" in result.stdout
+    assert "NOT PARALLEL" not in result.stdout
 
 
 @pytest.mark.parametrize("fail,done", [
-    ("git-fetch", 2), ("git-reset", 3), ("pip", 4), ("python", 5), ("list-units", 5), ("restart", 6),
+    ("git-fetch", 2), ("git-reset", 3), ("pip", 4), ("python", 5), ("list-units", 5),
 ])
 def test_stops_on_first_error(run, fail, done):
     result, calls = run("deployer", fail=fail)
     assert result.returncode != 0
     assert calls == SUCCESS[:done]
     assert "Deploy complete" not in result.stdout
+
+
+@pytest.mark.parametrize("unit", [c.split()[-1] for c in SUCCESS[5:]])
+def test_failed_restart_fails_the_deploy_after_trying_all(run, unit):
+    result, calls = run("cts", fail=unit)
+    assert result.returncode != 0
+    assert calls == SUCCESS
+    assert "Deploy complete" not in result.stdout
+
+
+def test_trader_that_dies_after_its_restart_fails_the_deploy(run):
+    unit = "cts-paper-trader@macd.service"
+    result, calls = run("cts", dead=unit)
+    assert result.returncode != 0
+    assert calls == SUCCESS
+    assert f"Not active after the restart: {unit}" in result.stdout
+
+
+def test_finishes_when_the_connection_is_gone(run):
+    reader, writer = os.pipe()
+    os.close(reader)  # every write to stdout now fails, as after a dropped connection
+    try:
+        result, calls = run("cts", stdout=writer)
+    finally:
+        os.close(writer)
+    assert result.returncode == 0
+    assert calls == SUCCESS
 
 
 def test_stops_before_changes_when_ownership_is_wrong(run):
@@ -108,7 +143,7 @@ def test_stops_before_changes_when_ownership_is_wrong(run):
 def test_inactive_downloader_timer_is_not_started(run):
     result, calls = run("root", timer_active="0")
     assert result.returncode == 0
-    assert calls == SUCCESS[:-1]
+    assert calls == SUCCESS[:5] + SUCCESS[6:]
 
 
 def test_script_never_touches_learning_units_or_enables_anything():

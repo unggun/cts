@@ -128,9 +128,13 @@ done                                                # one command per unit, no "
 ```
 
 **When you add or remove a strategy, update this file and install it again.** The
-deploy stops at the first running trader without a rule. By then the code is
-already updated, and the traders after it keep running the old code until they
-are restarted.
+deploy fails if a running trader has no rule. By then the code is already
+updated and the other traders are restarted, but that trader keeps running the
+old code until it is restarted.
+
+The deploy restarts all traders at the same time, waits for them, and then checks
+that each is active. If the SSH connection drops, the script still finishes on
+the server, so check the traders before running a failed deploy again.
 
 ### 7b. Allow key-only login
 
