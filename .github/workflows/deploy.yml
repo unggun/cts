@@ -22,6 +22,12 @@ jobs:
             # This log is public: don't print server details.
             set -euo pipefail
 
+            # Collect the output and print it at the end. If the SSH connection
+            # drops, the script then still finishes instead of dying on a write.
+            log="$(mktemp)"
+            exec 3>&1 >"$log" 2>&1
+            trap 'cat "$log" >&3 || true; rm -f "$log"' EXIT
+
             APP_DIR=/opt/cts
             APP_USER=cts
             APP_HOME="$(getent passwd "$APP_USER" | cut -d: -f6)"
@@ -65,15 +71,37 @@ jobs:
             # Reinitialize database (safe — only creates missing tables)
             as_app "$APP_DIR/venv/bin/python" -c "from src.data.database import init_db; init_db()"
 
-            # Restart all running paper trader instances
+            # Restart the running paper traders, and the downloader timer if it is
+            # active, all at the same time. One command per unit: the sudo rules
+            # allow only exact unit names.
             units="$(systemctl list-units --type=service --state=running --no-legend --plain 'cts-paper-trader@*' | awk '{print $1}')"
+            if systemctl is-active --quiet cts-downloader.timer; then
+              units="$units cts-downloader.timer"
+            fi
+            pids=()
             for unit in $units; do
-              as_root systemctl restart "$unit"
+              as_root systemctl restart "$unit" &
+              pids+=("$!")
             done
 
-            # Restart the downloader timer, only if it is already active
-            if systemctl is-active --quiet cts-downloader.timer; then
-              as_root systemctl restart cts-downloader.timer
+            # Wait for every restart before failing
+            failed=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || failed=1
+            done
+
+            # A restart succeeds as soon as the process exists, so give a trader
+            # that crashes at startup time to do so, then check them all.
+            sleep 15
+            for unit in $units; do
+              if ! systemctl is-active --quiet "$unit"; then
+                echo "Not active after the restart: $unit"
+                failed=1
+              fi
+            done
+            if [ "$failed" -ne 0 ]; then
+              echo "Deploy failed: not every unit restarted"
+              exit 1
             fi
 
             echo "Deploy complete: $(date)"
