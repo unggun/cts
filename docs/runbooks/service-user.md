@@ -18,9 +18,12 @@ id cts                                              # the user exists
 systemctl is-active cts-telegram-bot                # active
 systemctl cat cts-telegram-bot                      # note the current settings
 stat -c '%U:%G %a %n' /opt/cts/config.yaml          # expect cts:cts 600
-git -c safe.directory=/opt/cts -C /opt/cts status --short   # no changed tracked files (a deploy discards them)
+git -c safe.directory=/opt/cts -C /opt/cts status --short   # empty, or only ?? lines (see below)
 find /opt/cts -xdev -type f -links +1               # expect no output (no hard links)
 ```
+
+`git status` may print nothing. Lines starting with `??` are untracked files and
+are fine. Any other line is a changed tracked file, which a deploy would discard.
 
 ## 2. Install the drop-in
 
@@ -33,7 +36,7 @@ install -D -o root -g root -m 644 "$SRC" \
   /etc/systemd/system/cts-telegram-bot.service.d/service-user.conf
 systemctl daemon-reload
 systemd-analyze verify /etc/systemd/system/cts-telegram-bot.service   # no errors about this unit
-systemctl show cts-telegram-bot -p User -p Group -p ReadWritePaths    # cts, cts, /opt/cts/data
+systemctl show cts-telegram-bot -p User -p Group -p ReadWritePaths -p ProtectHome   # cts, cts, /opt/cts/data, tmpfs
 ```
 
 The running bot is unaffected until it restarts.
@@ -87,6 +90,8 @@ ps -o user=,args= -p "$(systemctl show -p MainPID --value cts-telegram-bot)"   #
 journalctl -u cts-telegram-bot --since "$(cat /root/cts-bot-start.txt)" --no-pager  # "started. Listening for commands..."
 ```
 
+The log should have no "Permission denied" lines.
+
 ## 6. Check the commands
 
 In Telegram, send `/help`, `/positions`, `/equity`, `/readiness`,
@@ -128,6 +133,18 @@ journalctl -u cts-telegram-bot --since "$(cat /root/cts-bot-start.txt)" --no-pag
 ```
 
 The `grep` should print nothing. Send the commands from step 6 once more.
+
+## Update an installed drop-in
+
+Repeat step 2 with the new file, then restart the bot and restart the 24-hour
+clock:
+
+```bash
+date '+%F %T' | tee /root/cts-bot-start.txt
+systemctl restart cts-telegram-bot
+```
+
+Then do the checks in steps 5, 6 and 8. Ownership doesn't need fixing again.
 
 ## Roll back
 

@@ -122,5 +122,6 @@ def test_dropin_settings():
     parser.read(DROPIN)
     service = dict(parser["Service"])
     expected = {"User": "cts", "Group": "cts", "NoNewPrivileges": "yes", "PrivateTmp": "yes",
-                "ProtectSystem": "strict", "ReadWritePaths": "/opt/cts/data"}
+                "ProtectSystem": "strict", "ReadWritePaths": "/opt/cts/data",
+                "ProtectHome": "tmpfs"}  # "yes" makes git log "Permission denied" at startup
     assert {k: service.get(k) for k in expected} == expected
