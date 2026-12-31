@@ -2,6 +2,7 @@
 script against stub commands (nothing real is fetched, installed or restarted)."""
 import configparser
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,6 +13,7 @@ import yaml
 ROOT = Path(__file__).parent.parent
 WORKFLOW = ROOT / ".github/workflows/deploy.yml"
 DROPIN = ROOT / "deploy/systemd/cts-telegram-bot.service.d/service-user.conf"
+SUDOERS = ROOT / "deploy/sudoers.d/cts-deploy"
 
 # Each stub logs "<effective user> <command> <args>". sudo and runuser switch
 # FAKE_USER and run the rest, so the log shows who really ran each command.
@@ -125,3 +127,31 @@ def test_dropin_settings():
                 "ProtectSystem": "strict", "ReadWritePaths": "/opt/cts/data",
                 "ProtectHome": "tmpfs"}  # "yes" makes git log "Permission denied" at startup
     assert {k: service.get(k) for k in expected} == expected
+
+
+def sudo_rules() -> list:
+    return [l for l in SUDOERS.read_text().splitlines() if l.strip() and not l.startswith("#")]
+
+
+def test_sudoers_file_is_accepted_by_visudo():
+    visudo = shutil.which("visudo", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if not visudo:
+        pytest.skip("needs visudo")
+    result = subprocess.run([visudo, "-cf", str(SUDOERS)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_sudoers_allows_only_exact_restarts():
+    rule = re.compile(r"cts ALL=\(root\) NOPASSWD: /usr/bin/systemctl restart "
+                      r"(cts-paper-trader@[a-z0-9_]+\.service|cts-downloader\.timer)")
+    rules = sudo_rules()
+    assert rules and len(set(rules)) == len(rules)
+    for line in rules:
+        assert rule.fullmatch(line), line  # also rules out wildcards and learning units
+
+
+def test_sudoers_covers_the_restarts_the_script_makes(run):
+    _, calls = run("cts")
+    restarts = [c.removeprefix("root ") for c in calls if c.startswith("root ")]
+    allowed = {line.split("/usr/bin/", 1)[1] for line in sudo_rules()}
+    assert restarts and set(restarts) <= allowed

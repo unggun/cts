@@ -99,26 +99,75 @@ In Telegram, send `/help`, `/positions`, `/equity`, `/readiness`,
 Read the `/readiness` reply: it shows a failure as "error" for a strategy and
 doesn't log it.
 
-## 7. Check what the deploy needs
+## 7. Set up the deploy account
 
-Set `DEPLOY_USER` to the login name the workflow uses. Skip this if it is root.
+The deploy logs in as `cts` with an SSH key, and uses `sudo` only for the
+restarts listed in `deploy/sudoers.d/cts-deploy`. If your workflow logs in as
+root, only the fetch check (7c) applies.
+
+### 7a. Install the sudo rules
+
+Check first: set `RULES` to your copy of `deploy/sudoers.d/cts-deploy`, read it,
+and compare it with the running traders. Each one needs its own line.
 
 ```bash
-sudo -u "$DEPLOY_USER" sudo -n -l systemctl restart cts-paper-trader@cvd.service
-sudo -u "$DEPLOY_USER" sudo -n -l systemctl restart cts-downloader.timer
-# Only if DEPLOY_USER is not cts:
-sudo -u "$DEPLOY_USER" sudo -n -u cts -- env true
+cat "$RULES"
+systemctl list-units --plain --no-legend --state=running 'cts-paper-trader@*'
+visudo -cf "$RULES"                                 # parsed OK; don't install it otherwise
 ```
 
-Each `-l` command should print the command back; the last should print nothing.
-Then check that `cts` can fetch. This changes nothing:
+Then install it, and check that every restart the deploy makes is allowed. This
+only asks sudo; it restarts nothing.
+
+```bash
+install -o root -g root -m 440 "$RULES" /etc/sudoers.d/cts-deploy
+visudo -c                                           # every file parsed OK
+for unit in $(systemctl list-units --plain --no-legend --state=running 'cts-paper-trader@*' | awk '{print $1}') cts-downloader.timer; do
+  runuser -u cts -- sudo -n -l /usr/bin/systemctl restart "$unit" || echo "NO RULE: $unit"
+done                                                # one command per unit, no "NO RULE"
+```
+
+**When you add or remove a strategy, update this file and install it again.** The
+deploy stops at the first running trader without a rule. By then the code is
+already updated, and the traders after it keep running the old code until they
+are restarted.
+
+### 7b. Allow key-only login
+
+Check first: the deploy key's public half is in the account's `authorized_keys`,
+and you still have another way in as root.
+
+```bash
+CTS_HOME="$(getent passwd cts | cut -d: -f6)"
+ssh-keygen -lf "$CTS_HOME/.ssh/authorized_keys"     # lists the deploy key's fingerprint
+sshd -T -C user=cts,host=localhost,addr=127.0.0.1 | grep -i '^pubkeyauthentication'   # yes
+```
+
+Then set the password field to `*`. No password can match it, so the account can
+log in with a key but never with a password. This replaces any existing password.
+
+```bash
+usermod -p '*' cts
+runuser -u cts -- chmod 700 "$CTS_HOME/.ssh"
+runuser -u cts -- chmod 600 "$CTS_HOME/.ssh/authorized_keys"
+stat -c '%U:%G %a %n' "$CTS_HOME/.ssh" "$CTS_HOME/.ssh/authorized_keys"   # cts:cts 700 and cts:cts 600
+getent shadow cts | cut -d: -f2                     # *
+```
+
+If you have the deploy key at hand, test it from another machine:
+`ssh -i <key> -p <port> cts@<host> true` should print nothing and succeed. Don't
+re-run an old deploy as a test, because it runs the old version of the workflow.
+
+### 7c. Check the fetch
+
+This changes nothing:
 
 ```bash
 runuser -u cts -- env HOME="$(getent passwd cts | cut -d: -f6)" \
-  git -C /opt/cts ls-remote https://github.com/unggun/cts.git refs/heads/main
+  git -C /opt/cts ls-remote https://github.com/unggun/cts.git refs/heads/main   # prints a commit
 ```
 
-Merge only when these pass. After the merge, check that the workflow run is
+Merge only when 7a to 7c pass. After the merge, check that the workflow run is
 green and `systemctl list-units 'cts-paper-trader@*'` shows the same traders
 running. The deploy doesn't restart the bot, so restart it by hand when a change
 touches bot code.
@@ -157,6 +206,9 @@ systemctl restart cts-telegram-bot
 systemctl is-active cts-telegram-bot                # active
 systemctl show cts-telegram-bot -p User             # the setting noted in step 1
 ```
+
+This rolls back the bot only. To withdraw the deploy's sudo rules as well, run
+`rm /etc/sudoers.d/cts-deploy`; the next deploy then stops at the first restart.
 
 Leave the ownership as it is. Before installing the drop-in again, repeat steps
 3 and 4.
