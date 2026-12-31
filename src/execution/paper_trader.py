@@ -20,9 +20,13 @@ from src.data.database import (
     get_connection, init_db, load_ohlcv, upsert_ohlcv, load_latest_parameter_row,
 )
 from src.backtest.engine import STRATEGY_REGISTRY
-from src.backtest.costs import costs_for_pair, describe_costs, net_pnl, trading_costs
+from src.backtest.costs import (
+    buy_cost, costs_for_pair, describe_costs, net_pnl, trading_costs,
+)
 from src.backtest.exits import trail_stop
+from src.backtest.sizing import position_size as size_position, sizing_limits
 from src.data.candles import last_closed_index
+from src.execution import account as acct
 from src.indicators.features import extract_features
 from src.indicators.regime import add_regime_columns, regime_pair
 from src.learning.filter_rules import load_active_filters, apply_filters
@@ -51,10 +55,10 @@ class PaperTrader:
 
         # State
         self.positions = {}  # pair -> position dict
-        self._last_signal_bar = {}  # pair -> closed candle already acted on
+        self._last_signal_bar = {}  # pair -> closed candle already dealt with
         self.costs = trading_costs(self.config)
-        self.capital =self.config.get("simulation", {}).get("initial_capital", 10_000_000)
-        self.initial_capital = self.capital
+        self.limits = sizing_limits(self.config.get("risk"))
+        self._open_account()
 
         # Restore persisted positions from DB
         self._restore_positions()
@@ -77,7 +81,11 @@ class PaperTrader:
         print(f"Strategy: {self.strategy}")
         print(f"Pairs: {', '.join(pairs)}")
         print(f"Timeframe: {timeframe}")
-        print(f"Initial capital: {self.capital:,.0f} IDR")
+        account = self._account()
+        print(f"Account: {account['capital']:,.0f} IDR capital, {account['cash']:,.0f} cash "
+              f"(started with {account['initial_capital']:,.0f})")
+        print(f"Sizing: {self.limits['risk_per_trade_pct']:.2%} risk per trade, at most "
+              f"{self.limits['max_position_value_pct']:.0%} of capital per position")
         for pair in pairs:
             print(f"Costs {pair}: {describe_costs(costs_for_pair(self.costs, pair))}")
         print(f"Parameters: {json.dumps(self.params, indent=2, default=str)}")
@@ -92,8 +100,9 @@ class PaperTrader:
                 self._run_cycle(pairs, timeframe)
 
                 # Status update
-                total_equity = self._calculate_equity(pairs)
-                pnl = (total_equity - self.initial_capital) / self.initial_capital
+                total_equity = self._calculate_equity()
+                initial = self._account()["initial_capital"]
+                pnl = (total_equity - initial) / initial
                 positions_str = ", ".join(
                     f"{p}: {pos['entry_price']:,.0f}"
                     for p, pos in self.positions.items()
@@ -110,7 +119,34 @@ class PaperTrader:
                 print(f"Error in trading loop: {e}")
                 time.sleep(30)
 
-        print(f"\nPaper trader stopped. Final equity: {self._calculate_equity(pairs):,.0f} IDR")
+        print(f"\nPaper trader stopped. Final equity: {self._calculate_equity():,.0f} IDR")
+
+    def _open_account(self):
+        """Load the strategy's stored account; the very first start creates it."""
+        initial = self.config.get("simulation", {}).get("initial_capital", 10_000_000)
+        conn = get_connection()
+        try:
+            with acct.transaction(conn):
+                carried_over = acct.open_account(conn, self.strategy, initial)
+                account = acct.load_account(conn, self.strategy)
+                self._last_signal_bar = acct.load_used_candles(conn, self.strategy)
+        finally:
+            conn.close()
+        print(f"  Account: {account['capital']:,.0f} IDR capital, {account['cash']:,.0f} cash")
+        if carried_over:
+            print(f"  {carried_over} open position(s) from before this account: they run to "
+                  "their exit but don't touch its cash")
+        gap = acct.discrepancy(account)
+        if abs(gap) >= 1:
+            print(f"  ⚠️ {self.strategy}: cash and trade records disagree by {gap:+,.0f} IDR",
+                  file=sys.stderr, flush=True)
+
+    def _account(self) -> dict:
+        conn = get_connection()
+        try:
+            return acct.load_account(conn, self.strategy)
+        finally:
+            conn.close()
 
     def _run_cycle(self, pairs: list, timeframe: str):
         """Process every pair once, the regime pair (BTC) first: every pair's
@@ -202,15 +238,19 @@ class PaperTrader:
             else:
                 # Same ATR trailing stop as the backtest engine, for all positions.
                 from src.indicators.features import _atr
-                pos["highest_high"] = max(pos.get("highest_high", pos["entry_price"]), high)
+                highest = max(pos.get("highest_high", pos["entry_price"]), high)
+                changed = highest > pos.get("highest_high", pos["entry_price"])
+                pos["highest_high"] = highest
                 atr = _atr(df["high"].values, df["low"].values, df["close"].values, 14)
                 trail_mult = strategy_params.get("trailing_atr_multiplier", 3.0)
                 new_stop = trail_stop(pos["entry_price"], pos["stop_loss"],
                                       pos["highest_high"], atr, trail_mult)
                 if new_stop > pos["stop_loss"]:
                     pos["stop_loss"] = new_stop
-                    self._persist_stop(conn, pos)
+                    changed = True
                     print(f"  ↗ {pair} trailing stop raised to {new_stop:,.0f}")
+                if changed:
+                    self._persist_stop(conn, pos)
 
         # ── Check entry ──
         # Signals are only acted on once their candle has closed, matching the
@@ -221,41 +261,56 @@ class PaperTrader:
             return
         signal_bar = df.index[signal_idx]
 
-        if pair not in self.positions and self._last_signal_bar.get(pair) != signal_bar:
-            if df.iloc[signal_idx].get(signal_col) == "buy":
-                self._last_signal_bar[pair] = signal_bar
-                levels = dict(levels_fn(df, signal_idx, strategy_params))
-                # Fill at the current price, keeping the signal's stop/target.
-                levels["entry"] = current_price
-                levels["risk"] = current_price - levels["stop_loss"]
-                if levels.get("target") is not None and levels["risk"] > 0:
-                    levels["risk_reward"] = (levels["target"] - current_price) / levels["risk"]
+        # A buy signal is dealt with once, the first time its closed candle is seen.
+        # Whatever comes of it (a trade, or none because of a filter, the gate, an open
+        # position, the position limit or cash), that candle is used up, also after a
+        # restart: a signal turned down once is not bought later at another price.
+        if (df.iloc[signal_idx].get(signal_col) == "buy"
+                and self._last_signal_bar.get(pair) != signal_bar):
+            levels = dict(levels_fn(df, signal_idx, strategy_params))
+            # Fill at the current price, keeping the signal's stop/target.
+            levels["entry"] = current_price
+            levels["risk"] = current_price - levels["stop_loss"]
+            if levels.get("target") is not None and levels["risk"] > 0:
+                levels["risk_reward"] = (levels["target"] - current_price) / levels["risk"]
 
-                min_rr = strategy_params.get("min_risk_reward", 2.0)
-                if levels["risk"] <= 0:
-                    print(f"  ⏭️ SKIPPED {pair}: price already below signal stop")
-                elif levels["risk_reward"] >= min_rr or levels.get("target") is None:
-                    # Check max positions
-                    max_pos = self.params.get("risk", {}).get("max_positions", 3)
-                    if len(self.positions) < max_pos:
-                        features = extract_features(df, signal_idx)
-
-                        if getattr(self, "gate", False) and gate_blocks(features):
-                            print(f"  ⏭️ GATED {pair}: {GATE_REASON}")
-                            conn.close()
-                            return
-
-                        # Apply filter rules
-                        if self.filters:
-                            should_skip, skip_reason = apply_filters(features, self.filters)
-                            if should_skip:
-                                print(f"  ⏭️ FILTERED {pair}: {skip_reason}")
-                                conn.close()
-                                return
-
-                        self._open_position(conn, pair, levels, features)
+            features, no_trade = self._check_entry(df, signal_idx, pair, levels,
+                                                   strategy_params)
+            if no_trade is None:
+                no_trade = self._open_position(conn, pair, levels, features, signal_bar)
+            else:
+                self._use_candle(conn, pair, signal_bar)
+            if no_trade:
+                print(f"  ⏭️ SKIPPED {pair}: {no_trade}")
 
         conn.close()
+
+    def _check_entry(self, df, idx: int, pair: str, levels: dict, strategy_params: dict):
+        """Every entry rule except size. Returns ``(features, None)`` or ``(None, reason)``."""
+        if pair in self.positions:
+            return None, "already holding this pair"
+        if levels["risk"] <= 0:
+            return None, "price already below signal stop"
+        min_rr = strategy_params.get("min_risk_reward", 2.0)
+        if levels.get("target") is not None and levels["risk_reward"] < min_rr:
+            return None, f"risk/reward {levels['risk_reward']:.2f} below {min_rr}"
+        max_pos = self.params.get("risk", {}).get("max_positions", 3)
+        if len(self.positions) >= max_pos:
+            return None, f"{len(self.positions)} positions already open (limit {max_pos})"
+        features = extract_features(df, idx)
+        if getattr(self, "gate", False) and gate_blocks(features):
+            return None, f"GATED, {GATE_REASON}"
+        if self.filters:
+            should_skip, skip_reason = apply_filters(features, self.filters)
+            if should_skip:
+                return None, f"FILTERED, {skip_reason}"
+        return features, None
+
+    def _use_candle(self, conn, pair: str, signal_bar):
+        """Record that this candle's signal was dealt with, without a trade."""
+        with acct.transaction(conn):
+            acct.mark_candle_used(conn, self.strategy, pair, signal_bar)
+        self._last_signal_bar[pair] = signal_bar
 
     def _read_learned_state(self):
         """Newest parameter row and active filters, read from one DB snapshot.
@@ -317,54 +372,60 @@ class PaperTrader:
             print(f"  ⚠️ Could not read the regime gate: {e}")
             return getattr(self, "gate", False)
 
-    def _open_position(self, conn, pair: str, levels: dict, features: dict):
-        """Open a paper trading position."""
-        max_pos_pct = self.params.get("risk", {}).get("max_position_pct", 0.05)
-        risk_amount = self.capital * max_pos_pct
+    def _open_position(self, conn, pair: str, levels: dict, features: dict,
+                       signal_bar=None) -> str | None:
+        """Buy ``pair``. Returns None, or why the account can't.
 
-        if levels["risk"] > 0:
-            position_size = risk_amount / levels["risk"]
-        else:
-            return
-
-        cost = position_size * levels["entry"]
-        if cost > self.capital * 0.95:
-            position_size = self.capital * 0.95 / levels["entry"]
-
-        self.positions[pair] = {
-            "entry_time": datetime.now().isoformat(),
-            "entry_price": levels["entry"],
-            "stop_loss": levels["stop_loss"],
-            "target": levels.get("target"),
-            "position_size": position_size,
-            "is_ath": levels.get("is_ath", False),
-            "highest_high": levels["entry"],
-            "features": features,
-            "costs": costs_for_pair(self.costs, pair),
-        }
-
-        # Persist to DB
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO trade_journal
-            (mode, pair, strategy, direction, entry_time, entry_price,
-             stop_loss, take_profit, position_size, features_json,
-             protection_mode, param_id, costs_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            "paper", pair, self.strategy, "long",
-            self.positions[pair]["entry_time"], levels["entry"],
-            levels["stop_loss"], levels.get("target"), position_size,
-            json.dumps(features), "simulated", self.param_row_id,
-            json.dumps(self.positions[pair]["costs"]),
-        ))
-        self.positions[pair]["id"] = cur.lastrowid
-        conn.commit()
+        The trade, the cash it spends and the used candle are stored in one
+        transaction; memory changes only after it is committed.
+        """
+        applied = costs_for_pair(self.costs, pair)
+        pos = None
+        with acct.transaction(conn):
+            account = acct.load_account(conn, self.strategy)
+            size, no_trade = size_position(account["capital"], account["cash"],
+                                           levels["entry"], levels["stop_loss"],
+                                           applied, self.limits)
+            if signal_bar is not None:
+                acct.mark_candle_used(conn, self.strategy, pair, signal_bar)
+            if not no_trade:
+                pos = {
+                    "entry_time": datetime.now().isoformat(),
+                    "entry_price": levels["entry"],
+                    "stop_loss": levels["stop_loss"],
+                    "target": levels.get("target"),
+                    "position_size": size,
+                    "is_ath": levels.get("is_ath", False),
+                    "highest_high": levels["entry"],
+                    "features": features,
+                    "costs": applied,
+                    "account": acct.ACCOUNT,
+                    "entry_cost": buy_cost(levels["entry"], size, applied),
+                }
+                cur = conn.execute("""
+                    INSERT INTO trade_journal
+                    (mode, pair, strategy, direction, entry_time, entry_price,
+                     stop_loss, take_profit, position_size, features_json,
+                     protection_mode, param_id, costs_json, account, entry_cost, highest_high)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    "paper", pair, self.strategy, "long", pos["entry_time"], pos["entry_price"],
+                    pos["stop_loss"], pos["target"], size, json.dumps(features), "simulated",
+                    self.param_row_id, json.dumps(applied), pos["account"], pos["entry_cost"],
+                    pos["highest_high"],
+                ))
+                pos["id"] = cur.lastrowid
+                acct.add_cash(conn, self.strategy, -pos["entry_cost"])
+        if signal_bar is not None:
+            self._last_signal_bar[pair] = signal_bar
+        if no_trade:
+            return no_trade
+        self.positions[pair] = pos
 
         target_str = f"{levels['target']:,.0f}" if levels.get("target") else "ATH trail"
         print(f"  📈 OPENED {pair} @ {levels['entry']:,.0f} | "
               f"SL: {levels['stop_loss']:,.0f} | Target: {target_str} | "
-              f"Size: {position_size:.6f}")
+              f"Size: {size:.6f} ({pos['entry_cost']:,.0f} IDR)")
 
         self._notify(
             f"📈 *PAPER BUY {pair}*\n"
@@ -372,53 +433,54 @@ class PaperTrader:
             f"Entry: {levels['entry']:,.0f}\n"
             f"Stop loss: {levels['stop_loss']:,.0f}\n"
             f"Target: {target_str}\n"
-            f"Size: {position_size:.6f}"
+            f"Size: {size:.6f} ({pos['entry_cost']:,.0f} IDR)"
         )
 
     def _close_position(self, conn, pair: str, exit_price: float, reason: str):
-        """Close a paper trading position and journal it."""
-        pos = self.positions.pop(pair)
+        """Close a paper trading position and journal it.
+
+        The exit and the cash it returns are stored in one transaction. A position
+        carried over from before the account changes only its own journal row.
+        """
+        pos = self.positions[pair]
 
         # A trade keeps the costs recorded when it opened. Positions opened
         # before costs were recorded have none and pay the current ones.
         applied = pos.get("costs") or costs_for_pair(self.costs, pair)
         pnl_absolute, pnl_pct = net_pnl(
             pos["entry_price"], exit_price, pos["position_size"], applied)
-        self.capital += pnl_absolute
+        with acct.transaction(conn):
+            conn.execute("""
+                UPDATE trade_journal SET
+                    exit_time=?, exit_price=?, exit_reason=?,
+                    pnl_pct=?, pnl_absolute=?, costs_json=?
+                WHERE id=?
+            """, (
+                datetime.now().isoformat(), exit_price, reason,
+                pnl_pct, pnl_absolute, json.dumps(applied), pos["id"],
+            ))
+            if pos["account"] == acct.ACCOUNT:
+                acct.add_cash(conn, self.strategy, pos["entry_cost"] + pnl_absolute)
+        del self.positions[pair]
 
         emoji = "✅" if pnl_pct > 0 else "❌"
+        old = "" if pos["account"] == acct.ACCOUNT else " | from before this account"
         print(f"  {emoji} CLOSED {pair} @ {exit_price:,.0f} | "
               f"PnL: {pnl_pct:+.2%} ({pnl_absolute:+,.0f} IDR) | "
-              f"Reason: {reason}")
-
-        # Update the open journal entry with exit info
-        cur = conn.cursor()
-        cur.execute("""
-            UPDATE trade_journal SET
-                exit_time=?, exit_price=?, exit_reason=?,
-                pnl_pct=?, pnl_absolute=?, costs_json=?
-            WHERE mode='paper' AND pair=? AND strategy=?
-                AND exit_time IS NULL
-            ORDER BY created_at DESC LIMIT 1
-        """, (
-            datetime.now().isoformat(), exit_price, reason,
-            pnl_pct, pnl_absolute, json.dumps(applied), pair, self.strategy
-        ))
-        conn.commit()
+              f"Reason: {reason}{old}")
 
         self._notify(
             f"{emoji} *PAPER SELL {pair}* ({reason})\n"
             f"Strategy: {self.strategy}\n"
             f"Exit: {exit_price:,.0f}\n"
             f"PnL: {pnl_pct:+.2%} ({pnl_absolute:+,.0f} IDR)"
+            + ("\nOpened before the current account; not part of its results" if old else "")
         )
 
     def _persist_stop(self, conn, pos: dict):
-        """Save a ratcheted trailing stop so it survives restarts."""
-        if pos.get("id") is None:
-            return
-        conn.execute("UPDATE trade_journal SET stop_loss=? WHERE id=?",
-                     (pos["stop_loss"], pos["id"]))
+        """Save the trailing stop and its high-water mark so they survive restarts."""
+        conn.execute("UPDATE trade_journal SET stop_loss=?, highest_high=? WHERE id=?",
+                     (pos["stop_loss"], pos["highest_high"], pos["id"]))
         conn.commit()
 
     def _restore_positions(self):
@@ -427,7 +489,8 @@ class PaperTrader:
         cur = conn.cursor()
         cur.execute("""
             SELECT id, pair, entry_time, entry_price, stop_loss, take_profit,
-                   position_size, features_json, costs_json
+                   position_size, features_json, costs_json,
+                   account, entry_cost, highest_high
             FROM trade_journal
             WHERE mode='paper' AND strategy=? AND exit_time IS NULL
         """, (self.strategy,))
@@ -435,9 +498,11 @@ class PaperTrader:
         for row in rows:
             self.positions[row["pair"]] = {
                 "id": row["id"],
-                # The persisted stop already holds any trailing ratchet, so
-                # restarting the high-water mark at entry is safe.
-                "highest_high": row["entry_price"],
+                # Missing on positions from before it was stored. Their stop already
+                # holds any trailing ratchet, so starting again at entry is safe.
+                "highest_high": row["highest_high"] or row["entry_price"],
+                "account": row["account"],
+                "entry_cost": row["entry_cost"],
                 "entry_time": row["entry_time"],
                 "entry_price": row["entry_price"],
                 "stop_loss": row["stop_loss"],
@@ -471,15 +536,18 @@ class PaperTrader:
         except Exception:
             pass
 
-    def _calculate_equity(self, pairs: list) -> float:
-        """Calculate total equity including unrealized P&L."""
-        equity = self.capital
+    def _calculate_equity(self) -> float:
+        """What the account would hold if it sold everything now, after costs.
+        Positions carried over from before the account are not in it."""
+        account = self._account()
+        equity = account["capital"]
         for pair, pos in self.positions.items():
+            if pos["account"] != acct.ACCOUNT:
+                continue
             try:
-                ticker = self.exchange.fetch_ticker(pair)
-                current_price = ticker["last"]
-                unrealized = (current_price - pos["entry_price"]) * pos["position_size"]
-                equity += unrealized
+                price = self.exchange.fetch_ticker(pair)["last"]
+                equity += net_pnl(pos["entry_price"], price, pos["position_size"],
+                                  pos["costs"])[0]
             except Exception:
                 pass
         return equity

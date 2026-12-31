@@ -1,6 +1,7 @@
 """Query active positions for paper and live trading."""
 import json
 from src.data.database import get_connection, init_db
+from src.execution.account import CARRIED_OVER
 
 
 def get_open_positions(mode: str = None, strategy: str = None) -> list[dict]:
@@ -51,8 +52,9 @@ def print_positions(positions: list[dict]):
         print(f"  {pos['pair']:12s} | Entry: {pos['entry_price']:>14,.0f} | "
               f"SL: {pos['stop_loss']:>14,.0f} | Target: {target_str:>14s} | "
               f"Size: {pos['position_size']:.6f}")
+        old = " | from before the paper account" if pos.get("account") == CARRIED_OVER else ""
         print(f"  {'':12s} | Opened: {pos['entry_time'][:19]} | "
-              f"Protection: {prot}")
+              f"Protection: {prot}{old}")
 
     print()
 

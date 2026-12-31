@@ -24,6 +24,7 @@ import requests as req
 from src.config import load_config
 from src.data.database import get_connection, init_db
 from src.data.downloader import create_exchange
+from src.execution.account import CARRIED_OVER, load_account
 
 
 class TelegramBot:
@@ -234,48 +235,65 @@ class TelegramBot:
 
             target = f"{r['take_profit']:,.0f}" if r.get("take_profit") else "ATH"
             prot = r.get("protection_mode") or "—"
+            old = "\n    _opened before the paper account_" \
+                if r.get("account") == CARRIED_OVER else ""
             lines.append(
                 f"  *{r['pair']}*\n"
                 f"    Entry: {r['entry_price']:,.0f}\n"
                 f"    SL: {r['stop_loss']:,.0f} | TP: {target}\n"
-                f"    Size: {r['position_size']:.6f} | Prot: `{prot}`"
+                f"    Size: {r['position_size']:.6f} | Prot: `{prot}`{old}"
             )
 
         lines.append(f"\n_Total: {len(rows)} position(s)_")
         return "\n".join(lines)
 
     def _cmd_equity(self, args: list) -> str:
-        """Show equity summary by reading running paper trader state."""
+        """Paper accounts, then open positions and recent results. Trades from before
+        the accounts are listed apart and never added to an account's figures."""
         init_db()
         conn = get_connection()
         cur = conn.cursor()
 
+        strategies = [r["strategy"] for r in conn.execute(
+            "SELECT strategy FROM paper_accounts ORDER BY strategy")]
+        accounts = [load_account(conn, s) for s in strategies]
+
         # Get open positions grouped by strategy
         cur.execute("""
             SELECT mode, strategy, COUNT(*) as count,
+                   mode = 'paper' AND account IS NOT 'paper' as old,
                    GROUP_CONCAT(pair, ', ') as pairs
             FROM trade_journal
             WHERE exit_time IS NULL
-            GROUP BY mode, strategy
-            ORDER BY mode, strategy
+            GROUP BY mode, old, strategy
+            ORDER BY mode, old, strategy
         """)
         open_rows = cur.fetchall()
 
         # Get recent closed trades (last 7 days)
         cur.execute("""
             SELECT mode, strategy, COUNT(*) as count,
+                   mode = 'paper' AND account IS NOT 'paper' as old,
                    SUM(CASE WHEN pnl_pct > 0 THEN 1 ELSE 0 END) as wins,
                    SUM(pnl_absolute) as total_pnl
             FROM trade_journal
             WHERE exit_time IS NOT NULL
                 AND exit_time >= datetime('now', '-7 days')
-            GROUP BY mode, strategy
-            ORDER BY mode, strategy
+            GROUP BY mode, old, strategy
+            ORDER BY mode, old, strategy
         """)
         closed_rows = cur.fetchall()
         conn.close()
 
         lines = ["📊 *Equity Summary*\n"]
+
+        if accounts:
+            lines.append("*Paper Accounts* (open positions at cost):")
+            for a in accounts:
+                change = a["capital"] / a["initial_capital"] - 1
+                lines.append(f"  📄 {a['strategy'].upper()}: {a['capital']:,.0f} IDR "
+                             f"({change:+.2%}) | cash {a['cash']:,.0f} | {a['open']} open")
+            lines.append("")
 
         if open_rows:
             lines.append("*Open Positions:*")
@@ -285,6 +303,7 @@ class TelegramBot:
                 lines.append(
                     f"  {icon} {r['strategy'].upper()}: "
                     f"{r['count']} pos ({r['pairs']})"
+                    + (" — _before the account_" if r["old"] else "")
                 )
         else:
             lines.append("_No open positions_")
@@ -301,6 +320,7 @@ class TelegramBot:
                     f"  {icon} {r['strategy'].upper()}: "
                     f"{r['count']} trades | WR: {wr:.0f}% | "
                     f"{emoji} {pnl:+,.0f} IDR"
+                    + (" — _before the account_" if r["old"] else "")
                 )
         else:
             lines.append("\n_No closed trades in last 7 days_")

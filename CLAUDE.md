@@ -109,6 +109,8 @@ The analyzer learns from the **unfiltered** train trades, so a filter's blind sp
 
 `src/backtest/costs.py` is the only place that turns prices into net P&L; the engine, the paper trader and every learning tool use it. Fees are separate per side and all-in for IDR market orders: `costs.buy_fee_pct` (0.2222%) and `costs.sell_fee_pct` (0.4322%, includes income tax). On top, each side pays a price cost: the **larger** of the pair's `costs.half_spread_pct` and `costs.slippage_pct`, never the sum (`half_spread_pct.default` covers unlisted pairs). The old single `costs.fee_pct` is ignored with a warning. Each trade stores the rates it was charged in `costs_json` (`trade_journal`, `backtest_trades`): NULL means an older trade, or a live trade, whose P&L is gross. A paper position keeps the rates recorded when it opened. Rates, sources and measured spreads: `docs/trading-costs.md`.
 
+`src/backtest/sizing.py` is the only position-size function for the engine and the paper trader: at most `risk.risk_per_trade_pct` (1%) of capital lost at the stop and `risk.max_position_value_pct` (30%) of capital spent, both including costs, and never more than the cash. Capital is cash plus the entry cost of open positions. The limits come only from the config: `promotion.drop_legacy` removes any stored `risk` copy. `risk.max_position_pct` (the share risked, despite its name) is read only by the live trader.
+
 The paper trader enters only on closed candles (`src/data/candles.py`) and uses the same ATR trailing stop as the engine (`src/backtest/exits.py`), persisting ratcheted stops to `trade_journal`. The live trader still acts on the forming candle and does not trail fixed-target (OCO) positions.
 
 ### Backtest Tool
@@ -125,11 +127,11 @@ Claude returns a confidence level (low/medium/high). It does not gate promotion:
 
 ### Database Schema
 
-Eight tables in SQLite: `ohlcv` (candle data), `backtest_trades`, `strategy_parameters` (versioned), `learning_sessions` (Claude review history), `simulation_results`, `trade_journal` (paper/live trades), `filter_rules` (active trade filters), `regime_gates` (per-strategy regime gate decisions). Schema is in `src/data/database.py:init_db()` and `src/learning/filter_rules.py:init_filter_rules_table()`.
+Ten tables in SQLite: `ohlcv` (candle data), `backtest_trades`, `strategy_parameters` (versioned), `learning_sessions` (Claude review history), `simulation_results`, `trade_journal` (paper/live trades), `filter_rules` (active trade filters), `regime_gates` (per-strategy regime gate decisions), `paper_accounts` (cash per strategy), `paper_signal_candles` (last used signal candle per pair). Schema is in `src/data/database.py:init_db()` and `src/learning/filter_rules.py:init_filter_rules_table()`.
 
 ### Paper & Live Trading
 
-`src/execution/paper_trader.py` connects to Tokocrypto for real-time prices but executes trades in the local database. `src/execution/live_trader.py` places real orders. Both traders:
+`src/execution/paper_trader.py` connects to Tokocrypto for real-time prices but executes trades in the local database. `src/execution/live_trader.py` places real orders. The paper trader keeps one account per strategy (`src/execution/account.py`, tables `paper_accounts` and `paper_signal_candles`): created once with IDR 10M, it survives restarts, and cash, the trade row and the used candle change in one transaction. `trade_journal.account` is `paper` for its trades and `carried_over` for positions that were open before it existed, which never touch it. Details: `docs/paper-account.md`. Both traders:
 - Persist open positions to `trade_journal` (with `exit_time IS NULL` for open trades)
 - Restore positions from DB on startup (survives restarts)
 - Send Telegram notifications on every buy/sell

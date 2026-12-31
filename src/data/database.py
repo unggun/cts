@@ -27,6 +27,19 @@ def get_connection(db_path: str = None) -> sqlite3.Connection:
     return conn
 
 
+def _add_column(cur, table: str, column: str, sql_type: str):
+    """Add a nullable column if it's missing. Safe when several processes start at once."""
+    cur.execute(f"PRAGMA table_info({table})")
+    if column in {row["name"] for row in cur.fetchall()}:
+        return
+    try:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+    except sqlite3.OperationalError as e:
+        # Another process (paper trader, learning cycle) added it first.
+        if "duplicate column" not in str(e):
+            raise
+
+
 def init_db(db_path: str = None):
     """Create all tables if they don't exist."""
     conn = get_connection(db_path)
@@ -185,14 +198,31 @@ def init_db(db_path: str = None):
     # JSON from src/backtest/costs.py:costs_for_pair. NULL on trades from before
     # this column, and on live trades, whose P&L is the gross price change.
     for table in ("trade_journal", "backtest_trades"):
-        cur.execute(f"PRAGMA table_info({table})")
-        if "costs_json" not in {row["name"] for row in cur.fetchall()}:
-            try:
-                cur.execute(f"ALTER TABLE {table} ADD COLUMN costs_json TEXT")
-            except sqlite3.OperationalError as e:
-                # Another process (paper trader, learning cycle) added it first.
-                if "duplicate column" not in str(e):
-                    raise
+        _add_column(cur, table, "costs_json", "TEXT")
+
+    # ── Paper accounts (src/execution/account.py) ──
+    # account: 'paper' = the account's own trade, 'carried_over' = was open when the
+    # account was created. entry_cost: cash spent on entry. highest_high: the trailing
+    # stop's high-water mark, so a restart resumes with the same position.
+    _add_column(cur, "trade_journal", "account", "TEXT")
+    _add_column(cur, "trade_journal", "entry_cost", "REAL")
+    _add_column(cur, "trade_journal", "highest_high", "REAL")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS paper_accounts (
+            strategy TEXT PRIMARY KEY,
+            initial_capital REAL NOT NULL,
+            cash REAL NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS paper_signal_candles (
+            strategy TEXT NOT NULL,
+            pair TEXT NOT NULL,
+            candle TEXT NOT NULL,
+            PRIMARY KEY (strategy, pair)
+        )
+    """)
 
     # ── Migration: holdout evaluation of each Claude proposal ──
     # Written by src/learning/promotion.py; read back into the next prompt.

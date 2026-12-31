@@ -168,7 +168,7 @@ def test_paper_and_backtest_charge_identical_costs(db, monkeypatch, pair, exit_p
                   "pnl_pct"):
         assert paper[field] == replay[field], field
     assert json.loads(paper["costs_json"]) == replay["costs"]
-    assert trader.capital == engine.capital
+    assert trader._account()["capital"] == pytest.approx(engine.capital, abs=1e-6)
     assert replay["pnl_pct"] < exit_price / 100 - 1  # something was charged
 
 
@@ -206,8 +206,11 @@ def test_open_trade_keeps_its_costs_across_a_restart_with_new_settings(db, monke
 
 def test_upgrade_keeps_old_rows_and_closes_open_positions(db, monkeypatch):
     conn = get_connection(db)
-    for table in ("trade_journal", "backtest_trades"):   # back to the old schema
-        conn.execute(f"ALTER TABLE {table} DROP COLUMN costs_json")
+    # Back to the old schema.
+    for table, column in (("trade_journal", "account"), ("trade_journal", "entry_cost"),
+                          ("trade_journal", "highest_high"), ("trade_journal", "costs_json"),
+                          ("backtest_trades", "costs_json")):
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     insert = ("INSERT INTO trade_journal (mode, pair, strategy, entry_time, entry_price, "
               "exit_time, exit_price, stop_loss, take_profit, position_size, pnl_pct, "
               "pnl_absolute) VALUES ('paper', ?, 'fake', '2026-12-01', 100, ?, ?, 90, 150, "
@@ -222,7 +225,7 @@ def test_upgrade_keeps_old_rows_and_closes_open_positions(db, monkeypatch):
     init_db(db)  # and running it again is harmless
     conn = get_connection(db)
     rows = conn.execute("SELECT * FROM trade_journal ORDER BY id").fetchall()
-    assert [tuple(r)[:-1] for r in rows] == before
+    assert [tuple(r)[:-4] for r in rows] == before
     assert [r["costs_json"] for r in rows] == [None, None]
 
     # The position opened by the old code is restored and closes at today's costs.
@@ -235,7 +238,7 @@ def test_upgrade_keeps_old_rows_and_closes_open_positions(db, monkeypatch):
     applied = costs_for_pair(trading_costs({}), "BTC/IDR")
     assert json.loads(closed_now["costs_json"]) == applied
     assert closed_now["pnl_pct"] == net_pnl(100.0, 110.0, 2.0, applied)[1]
-    assert tuple(closed_before)[:-1] == before[0] and closed_before["costs_json"] is None
+    assert tuple(closed_before)[:-4] == before[0] and closed_before["costs_json"] is None
 
 
 def test_old_code_can_still_write_to_the_upgraded_database(db):
